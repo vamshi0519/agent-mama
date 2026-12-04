@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-mama"
+version = "0.1.0"
+description = "Agent MAMA: Standalone, Tessent-compatible Design-for-Test (DFT) platform foundation"
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+
+[project.scripts]
+agent-mama = "agent_mama_main:main"
+
+[tool.setuptools]
+py-modules = ["agent_mama_main"]
+
+[tool.setuptools.packages.find]
+include = ["agent_mama*"]
