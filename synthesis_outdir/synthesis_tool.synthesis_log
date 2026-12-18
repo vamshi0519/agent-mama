@@ -1,0 +1,7 @@
+// Agent MAMA Native RTL Synthesis Log (yosys-free)
+// Top Module : mac_step
+// Output Dir : synthesis_outdir
+// Lowered 'mac_step': gates=26, dffs=4, latches=0
+// Tech-Mapped 'mac_step': gates=26, flops=4, area=56.20, pruned=0
+// Module 'mac_step': EQUIVALENT [sequential_cycles, cycles=32]
+// Synthesis Status : PASS

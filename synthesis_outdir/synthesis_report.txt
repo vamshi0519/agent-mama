@@ -1,0 +1,9 @@
+Agent MAMA Native RTL Synthesis Report
+Top Module     : mac_step
+Mapped Gates   : 26
+Mapped Flops   : 4
+Mapped Latches : 0
+Total Area     : 56.2000
+Equiv Status   : PASS (32 vectors/cycles)
+Warnings       : 0
+Errors         : 0

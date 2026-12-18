@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-mama"
+version = "0.1.0"
+description = "Standalone, Siemens Tessent-compatible Design-for-Test (DFT) platform and multi-agent engineering environment."
+requires-python = ">=3.10"
+license = { text = "Proprietary" }
+authors = [
+    { name = "Agent MAMA Engineering" },
+]
+keywords = ["dft", "atpg", "scan-insertion", "tessent", "verilog", "eda", "vcd"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+# Core runtime is 100% Python standard library (zero external runtime or EDA tools).
+dependencies = []
+
+[project.optional-dependencies]
+ui = ["pywebview>=5.0"]
+dev = ["pytest>=8.0", "ruff>=0.4"]
+build = ["pyinstaller>=6.0"]
+
+[project.scripts]
+agent-mama = "agent_mama_main:main"
+tessent = "agent_mama_main:tessent_main"
+
+[tool.setuptools]
+py-modules = ["agent_mama_main"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agent_mama*"]
+
+[tool.setuptools.package-data]
+"agent_mama.knowledge" = ["*.json"]
+"agent_mama.ui" = ["static/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

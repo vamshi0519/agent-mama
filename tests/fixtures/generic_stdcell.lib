@@ -1,0 +1,146 @@
+/* Generic Open-Format Reference Liberty Library */
+library (generic_stdcell) {
+  delay_model : table_lookup;
+
+  cell (GEN_TIE0) { area : 0.4; pin (Y) { direction : output; function : "0"; } }
+  cell (GEN_TIE1) { area : 0.4; pin (Y) { direction : output; function : "1"; } }
+  cell (GEN_BUF) {
+    area : 0.8; cell_footprint : "buf";
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "A"; timing () { related_pin : "A"; intrinsic_rise : 0.05; intrinsic_fall : 0.05; } }
+  }
+  cell (GEN_INV) {
+    area : 0.6; cell_footprint : "inv";
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "!A"; timing () { related_pin : "A"; intrinsic_rise : 0.04; intrinsic_fall : 0.04; } }
+  }
+  cell (GEN_AND2) {
+    area : 1.2; cell_footprint : "and2";
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "A & B"; }
+  }
+  cell (GEN_OR2) {
+    area : 1.2; cell_footprint : "or2";
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "A | B"; }
+  }
+  cell (GEN_NAND2) {
+    area : 1.0; cell_footprint : "nand2";
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "!(A & B)"; }
+  }
+  cell (GEN_NOR2) {
+    area : 1.0; cell_footprint : "nor2";
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "!(A | B)"; }
+  }
+  cell (GEN_XOR2) {
+    area : 1.8; cell_footprint : "xor2";
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "A ^ B"; }
+  }
+  cell (GEN_XNOR2) {
+    area : 1.8; cell_footprint : "xnor2";
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "!(A ^ B)"; }
+  }
+  cell (GEN_MUX2) {
+    area : 2.0; cell_footprint : "mux2";
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (S) { direction : input; }
+    pin (Y) { direction : output; function : "(!S & A) | (S & B)"; }
+  }
+  cell (GEN_TBUF) {
+    area : 1.8; cell_footprint : "tbuf";
+    pin (A) { direction : input; }
+    pin (OE) { direction : input; }
+    pin (Y) { direction : output; function : "A"; three_state : "!OE"; }
+  }
+  cell (GEN_DFF) {
+    area : 3.5; cell_footprint : "dff";
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin (D) { direction : input; }
+    pin (CK) { direction : input; clock : true; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (GEN_DFF_R) {
+    area : 4.0; cell_footprint : "dffr";
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; clear : "!RN"; }
+    pin (D) { direction : input; }
+    pin (CK) { direction : input; clock : true; }
+    pin (RN) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (GEN_DFF_N) {
+    area : 3.6; cell_footprint : "dffn";
+    ff (IQ, IQN) { clocked_on : "!CKN"; next_state : "D"; }
+    pin (D) { direction : input; }
+    pin (CKN) { direction : input; clock : true; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (GEN_SDFF) {
+    area : 4.8; cell_footprint : "dff";
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "(D * !SE) + (SI * SE)"; }
+    test_cell () {
+      pin (SI) { direction : input; signal_type : test_scan_in; }
+      pin (SE) { direction : input; signal_type : test_scan_enable; }
+      pin (Q) { direction : output; signal_type : test_scan_out; }
+    }
+    pin (D) { direction : input; }
+    pin (SI) { direction : input; }
+    pin (SE) { direction : input; }
+    pin (CK) { direction : input; clock : true; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (GEN_SDFF_R) {
+    area : 5.2; cell_footprint : "dffr";
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "(D * !SE) + (SI * SE)"; clear : "!RN"; }
+    test_cell () {
+      pin (SI) { direction : input; signal_type : test_scan_in; }
+      pin (SE) { direction : input; signal_type : test_scan_enable; }
+      pin (Q) { direction : output; signal_type : test_scan_out; }
+    }
+    pin (D) { direction : input; }
+    pin (SI) { direction : input; }
+    pin (SE) { direction : input; }
+    pin (CK) { direction : input; clock : true; }
+    pin (RN) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (GEN_SDFF_N) {
+    area : 4.9; cell_footprint : "dffn";
+    ff (IQ, IQN) { clocked_on : "!CKN"; next_state : "(D * !SE) + (SI * SE)"; }
+    test_cell () {
+      pin (SI) { direction : input; signal_type : test_scan_in; }
+      pin (SE) { direction : input; signal_type : test_scan_enable; }
+      pin (Q) { direction : output; signal_type : test_scan_out; }
+    }
+    pin (D) { direction : input; }
+    pin (SI) { direction : input; }
+    pin (SE) { direction : input; }
+    pin (CKN) { direction : input; clock : true; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (GEN_DLAT) {
+    area : 2.6;
+    latch (IQ, IQN) { enable : "G"; data_in : "D"; }
+    pin (D) { direction : input; }
+    pin (G) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (GEN_ICG) {
+    area : 3.0;
+    clock_gating_integrated_cell : latch_posedge_precontrol;
+    pin (CK) { direction : input; clock_gate_clock_pin : true; }
+    pin (E) { direction : input; clock_gate_enable_pin : true; }
+    pin (TE) { direction : input; clock_gate_test_pin : true; }
+    pin (ECK) { direction : output; clock_gate_out_pin : true; }
+  }
+}

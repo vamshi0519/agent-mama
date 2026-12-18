@@ -1,0 +1,234 @@
+// Generic Open-Format Reference Tessent Cell Library (.tcelllib)
+library_format_version = "2022.4";
+
+dft_cell_selection {
+    buf = GEN_BUF;
+    inv = GEN_INV;
+    and2 = GEN_AND2;
+    or2 = GEN_OR2;
+    nand2 = GEN_NAND2;
+    nor2 = GEN_NOR2;
+    xor2 = GEN_XOR2;
+    xnor2 = GEN_XNOR2;
+    mux2 = GEN_MUX2;
+    tie0 = GEN_TIE0;
+    tie1 = GEN_TIE1;
+    icg = GEN_ICG;
+    lockup_latch = GEN_LOCKUP_L;
+    lockup_flop = GEN_LOCKUP_F;
+}
+
+model GEN_TIE0 (Y) (
+    cell_type = tie0;
+    area = 0.4;
+    output (Y) ( function = "0"; )
+)
+
+model GEN_TIE1 (Y) (
+    cell_type = tie1;
+    area = 0.4;
+    output (Y) ( function = "1"; )
+)
+
+model GEN_BUF (A, Y) (
+    cell_type = buf;
+    area = 0.8;
+    input (A) ()
+    output (Y) ( function = "A"; )
+)
+
+model GEN_INV (A, Y) (
+    cell_type = inv;
+    area = 0.6;
+    input (A) ()
+    output (Y) ( function = "!A"; )
+)
+
+model GEN_AND2 (A, B, Y) (
+    cell_type = and;
+    area = 1.2;
+    input (A, B) ()
+    output (Y) ( function = "A & B"; )
+)
+
+model GEN_OR2 (A, B, Y) (
+    cell_type = or;
+    area = 1.2;
+    input (A, B) ()
+    output (Y) ( function = "A | B"; )
+)
+
+model GEN_NAND2 (A, B, Y) (
+    cell_type = nand;
+    area = 1.0;
+    input (A, B) ()
+    output (Y) ( function = "!(A & B)"; )
+)
+
+model GEN_NOR2 (A, B, Y) (
+    cell_type = nor;
+    area = 1.0;
+    input (A, B) ()
+    output (Y) ( function = "!(A | B)"; )
+)
+
+model GEN_XOR2 (A, B, Y) (
+    cell_type = xor;
+    area = 1.8;
+    input (A, B) ()
+    output (Y) ( function = "A ^ B"; )
+)
+
+model GEN_XNOR2 (A, B, Y) (
+    cell_type = xnor;
+    area = 1.8;
+    input (A, B) ()
+    output (Y) ( function = "!(A ^ B)"; )
+)
+
+model GEN_MUX2 (A, B, S, Y) (
+    cell_type = mux;
+    area = 2.0;
+    input (A, B, S) ()
+    output (Y) ( function = "(!S & A) | (S & B)"; )
+)
+
+model GEN_TBUF (A, OE, Y) (
+    cell_type = tristate;
+    area = 1.8;
+    input (A) ()
+    input (OE) ( output_enable; )
+    inout (Y) (
+        function = "A";
+        three_state = "!OE";
+    )
+)
+
+model GEN_DFF (D, CK, Q) (
+    cell_type = dff;
+    area = 3.5;
+    input (D) ()
+    input (CK) ( clock : rise; )
+    output (Q) ( primitive = _dff (1'b0, 1'b0, CK, D, Q, QN); )
+)
+
+model GEN_DFF_R (D, CK, RN, Q) (
+    cell_type = dff;
+    area = 4.0;
+    input (D) ()
+    input (CK) ( clock : rise; )
+    input (RN) ( reset : active_low; )
+    output (Q) ( primitive = _dff (1'b0, !RN, CK, D, Q, QN); )
+)
+
+model GEN_DFF_SR (D, CK, SN, RN, Q) (
+    cell_type = dff;
+    area = 4.5;
+    input (D) ()
+    input (CK) ( clock : rise; )
+    input (SN) ( set : active_low; )
+    input (RN) ( reset : active_low; )
+    output (Q) ( primitive = _dff (!SN, !RN, CK, D, Q, QN); )
+)
+
+model GEN_DFF_N (D, CKN, Q) (
+    cell_type = dff;
+    area = 3.6;
+    input (D) ()
+    input (CKN) ( clock : fall; )
+    output (Q) ( primitive = _dff (1'b0, 1'b0, !CKN, D, Q, QN); )
+)
+
+model GEN_SDFF (D, SI, SE, CK, Q) (
+    cell_type = sdff;
+    area = 4.8;
+    input (D, SI, SE) ()
+    input (CK) ( clock : rise; )
+    output (Q) ( primitive = _dff (1'b0, 1'b0, CK, IQ, Q, QN); )
+    scan_definition (
+        type = mux_scan;
+        scan_in = SI;
+        scan_enable = SE;
+        scan_out = Q;
+        non_scan_equiv = GEN_DFF;
+    )
+)
+
+model GEN_SDFF_R (D, SI, SE, CK, RN, Q) (
+    cell_type = sdff;
+    area = 5.2;
+    input (D, SI, SE) ()
+    input (CK) ( clock : rise; )
+    input (RN) ( reset : active_low; )
+    output (Q) ( primitive = _dff (1'b0, !RN, CK, IQ, Q, QN); )
+    scan_definition (
+        type = mux_scan;
+        scan_in = SI;
+        scan_enable = SE;
+        scan_out = Q;
+        non_scan_equiv = GEN_DFF_R;
+    )
+)
+
+model GEN_SDFF_SR (D, SI, SE, CK, SN, RN, Q) (
+    cell_type = sdff;
+    area = 5.8;
+    input (D, SI, SE) ()
+    input (CK) ( clock : rise; )
+    input (SN) ( set : active_low; )
+    input (RN) ( reset : active_low; )
+    output (Q) ( primitive = _dff (!SN, !RN, CK, IQ, Q, QN); )
+    scan_definition (
+        type = mux_scan;
+        scan_in = SI;
+        scan_enable = SE;
+        scan_out = Q;
+        non_scan_equiv = GEN_DFF_SR;
+    )
+)
+
+model GEN_SDFF_N (D, SI, SE, CKN, Q) (
+    cell_type = sdff;
+    area = 4.9;
+    input (D, SI, SE) ()
+    input (CKN) ( clock : fall; )
+    output (Q) ( primitive = _dff (1'b0, 1'b0, !CKN, IQ, Q, QN); )
+    scan_definition (
+        type = mux_scan;
+        scan_in = SI;
+        scan_enable = SE;
+        scan_out = Q;
+        non_scan_equiv = GEN_DFF_N;
+    )
+)
+
+model GEN_DLAT (D, G, Q) (
+    cell_type = dlat;
+    area = 2.6;
+    input (D, G) ()
+    output (Q) ( primitive = _dlat (1'b0, 1'b0, G, D, Q, QN); )
+)
+
+model GEN_LOCKUP_L (D, EN, Q) (
+    cell_type = lockup_latch;
+    area = 2.2;
+    input (D, EN) ()
+    output (Q) ( primitive = _dlat (1'b0, 1'b0, !EN, D, Q, QN); )
+)
+
+model GEN_LOCKUP_F (D, CK, Q) (
+    cell_type = lockup_flop;
+    area = 3.6;
+    input (D) ()
+    input (CK) ( clock : fall; )
+    output (Q) ( primitive = _dff (1'b0, 1'b0, !CK, D, Q, QN); )
+)
+
+model GEN_ICG (CK, E, TE, ECK) (
+    cell_type = icg;
+    clock_gating_integrated_cell = "latch_posedge_precontrol";
+    input (CK) ( clock : rise; )
+    input (E) ()
+    input (TE) ( test_enable; )
+    output (ECK) ()
+)
