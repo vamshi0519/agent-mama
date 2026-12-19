@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Sequence
 
 from agent_mama.cli import (
@@ -20,8 +21,11 @@ def build_parser(*, tessent_mode: bool = False):
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Primary entrypoint for ``agent-mama``."""
-    return run_cli(argv, tessent_mode=False)
+    """Primary entrypoint for ``agent-mama`` (defaults to GUI Visualizer when launched without args)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        args = ["--visualizer"]
+    return run_cli(args, tessent_mode=False)
 
 
 def tessent_main(argv: Sequence[str] | None = None) -> int:

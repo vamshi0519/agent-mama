@@ -22,6 +22,7 @@ from agent_mama.core.models import (
     CellDef,
     CellRole,
     DesignIR,
+    Fault,
     FlatGate,
     GateType,
     Instance,
@@ -51,6 +52,7 @@ class ObjectKind(str, Enum):
     SCAN_ELEMENT = "scan_element"
     DFT_SIGNAL = "dft_signal"
     LIB_CELL = "lib_cell"
+    FAULT = "fault"
 
 
 _COL_HANDLE_RE = re.compile(r"^_col_\d+$")
@@ -1926,6 +1928,41 @@ class CollectionManager:
             signals.values(), patterns=pats, filter_expr=filter_expr, use_regex=regexp, nocase=nocase
         )
         return self.registry.register(filtered, kind=ObjectKind.DFT_SIGNAL)
+
+    def get_faults(
+        self,
+        patterns: str | Sequence[str] | None = None,
+        *,
+        filter_expr: str | None = None,
+        regexp: bool = False,
+        nocase: bool = False,
+    ) -> TessentCollection:
+        pats = _normalize_patterns(patterns)
+        objs: list[DesignObject] = []
+        for f in self.session.faults:
+            fname = f"{f.hier_pin}:{f.fault_type.value}"
+            objs.append(
+                DesignObject(
+                    kind=ObjectKind.FAULT,
+                    full_name=fname,
+                    name=f.hier_pin,
+                    target=f,
+                    builtin_attrs={
+                        "fault_id": f.fault_id,
+                        "gate_id": f.gate_id,
+                        "pin_index": f.pin_index,
+                        "hier_pin": f.hier_pin,
+                        "fault_type": f.fault_type.value,
+                        "fault_class": f.fault_class.value,
+                        "equivalent_count": f.equivalent_count,
+                        "detected_pattern_id": f.detected_pattern_id,
+                    },
+                )
+            )
+        filtered = self._apply_filters(
+            objs, patterns=pats, filter_expr=filter_expr, use_regex=regexp, nocase=nocase
+        )
+        return self.registry.register(filtered, kind=ObjectKind.FAULT)
 
     # ------------------------------------------------------------------
     # Collection Manipulation & Name Extraction

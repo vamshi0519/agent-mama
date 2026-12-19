@@ -684,7 +684,10 @@ def _sequential_signature(cell: CellDef) -> tuple[Any, ...]:
     set_low = bool(ff_meta.get("set_active_low", False))
     reset_low = bool(ff_meta.get("reset_active_low", False))
 
-    out_pins = [p for p in cell.pins.values() if p.direction == PinDirection.OUTPUT]
+    all_out_pins = [p for p in cell.pins.values() if p.direction == PinDirection.OUTPUT]
+    non_so_outs = [p for p in all_out_pins if not p.is_scan_out]
+    data_non_so = [p for p in non_so_outs if not (p.function and _is_negated_single_pin(p.function))]
+    out_pins = non_so_outs if data_non_so else all_out_pins
     non_inv_outs = sum(1 for p in out_pins if p.function and not _is_negated_single_pin(p.function))
     inv_outs = sum(1 for p in out_pins if p.function and _is_negated_single_pin(p.function))
     out_sig = (non_inv_outs, inv_outs) if (non_inv_outs or inv_outs) else (len(out_pins), 0)

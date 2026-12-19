@@ -164,56 +164,74 @@ def _parse_scan_block_children(
     for ch in node.children:
         wt = ch.wrapper_type
         if wt == "TestEn" and test_enables is not None:
-            test_enables.append(
-                TcdTestEnSpec(
-                    pin=str(ch.get_property("pin", ch.instance_id or "")),
-                    polarity=str(ch.get_property("polarity", "active_high")),
-                    timing_mode=str(ch.get_property("timing_mode", "async")),
+            pins = [str(p.value) for p in ch.get_properties("pin")] or ([ch.instance_id] if ch.instance_id else [])
+            pols = [str(p.value) for p in ch.get_properties("polarity")]
+            tmodes = [str(p.value) for p in ch.get_properties("timing_mode")]
+            for i, pin_v in enumerate(pins):
+                test_enables.append(
+                    TcdTestEnSpec(
+                        pin=pin_v,
+                        polarity=pols[i] if i < len(pols) else (pols[-1] if pols else "active_high"),
+                        timing_mode=tmodes[i] if i < len(tmodes) else (tmodes[-1] if tmodes else "async"),
+                    )
                 )
-            )
         elif wt == "ModeEn" and mode_enables is not None:
-            mode_enables.append(
-                TcdModeEnSpec(
-                    pin=str(ch.get_property("pin", ch.instance_id or "")),
-                    polarity=str(ch.get_property("polarity", "active_high")),
+            pins = [str(p.value) for p in ch.get_properties("pin")] or ([ch.instance_id] if ch.instance_id else [])
+            pols = [str(p.value) for p in ch.get_properties("polarity")]
+            for i, pin_v in enumerate(pins):
+                mode_enables.append(
+                    TcdModeEnSpec(
+                        pin=pin_v,
+                        polarity=pols[i] if i < len(pols) else (pols[-1] if pols else "active_high"),
+                    )
                 )
-            )
         elif wt == "ScanEn" and scan_enables is not None:
-            scan_enables.append(
-                TcdScanEnSpec(
-                    pin=str(ch.get_property("pin", ch.instance_id or "")),
-                    active_polarity=str(
-                        ch.get_property(
-                            "active_polarity",
-                            ch.get_property("polarity", "active_high"),
-                        )
-                    ),
+            pins = [str(p.value) for p in ch.get_properties("pin")] or ([ch.instance_id] if ch.instance_id else [])
+            pols = [str(p.value) for p in (ch.get_properties("active_polarity") or ch.get_properties("polarity"))]
+            for i, pin_v in enumerate(pins):
+                scan_enables.append(
+                    TcdScanEnSpec(
+                        pin=pin_v,
+                        active_polarity=pols[i] if i < len(pols) else (pols[-1] if pols else "active_high"),
+                    )
                 )
-            )
         elif wt == "Clock" and clocks is not None:
-            off_raw = ch.get_property("off_state", "0")
-            clocks.append(
-                TcdClockSpec(
-                    pin=str(ch.get_property("pin", ch.instance_id or "")),
-                    off_state=str(int(off_raw) if isinstance(off_raw, (int, bool)) else off_raw),
-                    period=float(ch.get_property("period", 10.0)),
-                    capture_edge=str(ch.get_property("capture_edge", "posedge")),
+            pins = [str(p.value) for p in ch.get_properties("pin")] or ([ch.instance_id] if ch.instance_id else [])
+            offs = ch.get_properties("off_state")
+            pers = ch.get_properties("period")
+            edges = ch.get_properties("capture_edge")
+            for i, pin_v in enumerate(pins):
+                off_raw = offs[i].value if i < len(offs) else (offs[-1].value if offs else "0")
+                per_raw = pers[i].value if i < len(pers) else (pers[-1].value if pers else 10.0)
+                edg_raw = edges[i].value if i < len(edges) else (edges[-1].value if edges else "posedge")
+                clocks.append(
+                    TcdClockSpec(
+                        pin=pin_v,
+                        off_state=str(int(off_raw) if isinstance(off_raw, (int, bool)) else off_raw),
+                        period=float(per_raw),
+                        capture_edge=str(edg_raw),
+                    )
                 )
-            )
         elif wt == "ClockOut" and clock_outs is not None:
-            clock_outs.append(
-                TcdClockOutSpec(
-                    pin=str(ch.get_property("pin", ch.instance_id or "")),
-                    source_clock=ch.get_property("source_clock"),
+            pins = [str(p.value) for p in ch.get_properties("pin")] or ([ch.instance_id] if ch.instance_id else [])
+            srcs = ch.get_properties("source_clock")
+            for i, pin_v in enumerate(pins):
+                clock_outs.append(
+                    TcdClockOutSpec(
+                        pin=pin_v,
+                        source_clock=str(srcs[i].value) if i < len(srcs) else (str(srcs[-1].value) if srcs else None),
+                    )
                 )
-            )
         elif wt == "SetReset" and set_resets is not None:
-            set_resets.append(
-                TcdSetResetSpec(
-                    pin=str(ch.get_property("pin", ch.instance_id or "")),
-                    active_polarity=str(ch.get_property("active_polarity", "active_low")),
+            pins = [str(p.value) for p in ch.get_properties("pin")] or ([ch.instance_id] if ch.instance_id else [])
+            pols = [str(p.value) for p in ch.get_properties("active_polarity")]
+            for i, pin_v in enumerate(pins):
+                set_resets.append(
+                    TcdSetResetSpec(
+                        pin=pin_v,
+                        active_polarity=pols[i] if i < len(pols) else (pols[-1] if pols else "active_low"),
+                    )
                 )
-            )
         elif wt == "ScanChain" and chains is not None:
             chains.append(
                 TcdScanChainSpec(
@@ -529,6 +547,19 @@ def import_scan_mode_from_tcd(
             "port_name": te.pin,
             "active_polarity": _pol_bit(te.polarity),
         }
+    for clk in core.clocks:
+        clocks[clk.pin] = {
+            "sources": [clk.pin],
+            "off_state": clk.off_state,
+            "period": clk.period,
+            "edge": "negedge" if clk.off_state == "1" else "posedge",
+        }
+    for se in core.scan_enables:
+        dft_signals[se.pin] = {
+            "signal_type": "scan_enable",
+            "port_name": se.pin,
+            "active_polarity": _pol_bit(se.active_polarity),
+        }
 
     for mid, mspec in target_modes.items():
         eff_clocks = [*core.clocks, *mspec.clocks]
@@ -573,6 +604,8 @@ def import_scan_mode_from_tcd(
                 scan_enable=se_pin,
                 element_gate_ids=array("I"),
                 inversion_count=ch.inversion,
+                mode_name=mid,
+                clock_domain=ch.clock_pin or (eff_clocks[0].pin if eff_clocks else None),
             )
             chains_out.append(sc)
             total_chains += 1
@@ -593,7 +626,7 @@ def import_scan_mode_from_tcd(
             name=mode_key,
             mode_enable={me.pin: _pol_bit(me.polarity) for me in mspec.mode_enables},
             chains=chains_out,
-            is_internal=(mspec.mode_type in ("internal", "edt")),
+            is_internal=(mspec.mode_type in ("internal", "edt", "occ")),
         )
 
         # Auto-synthesize shift & load_unload procedures ready for DRC / ATPG / Phase 31 .testproc
@@ -736,17 +769,32 @@ class TcdManager:
                 )
         # DFT signals from design attributes
         dft_sigs = design.attributes.get("dft_signals")
+        seen_rsts: set[str] = set()
         if isinstance(dft_sigs, dict):
             for sname, meta in dft_sigs.items():
                 meta_d = dict(meta) if isinstance(meta, dict) else {}
-                stype = str(meta_d.get("signal_type", ""))
+                stype = str(meta_d.get("signal_type", "")).lower()
                 pol = "active_low" if str(meta_d.get("active_polarity", "1")) in ("0", "active_low") else "active_high"
                 if stype == "test_enable":
                     core.test_enables.append(TcdTestEnSpec(pin=sname, polarity=pol))
                 elif stype == "scan_enable":
                     core.scan_enables.append(TcdScanEnSpec(pin=sname, active_polarity=pol))
-                elif stype == "set_reset":
+                elif stype in ("set_reset", "async_reset", "async_set", "reset", "set"):
+                    seen_rsts.add(sname)
                     core.set_resets.append(TcdSetResetSpec(pin=sname, active_polarity=pol))
+
+        async_rsts = design.attributes.get("async_reset_signals")
+        if isinstance(async_rsts, dict):
+            for rname, rmeta in async_rsts.items():
+                if rname in seen_rsts:
+                    continue
+                off_s = str(rmeta.get("off_state", "0")) if isinstance(rmeta, dict) else "0"
+                pol = "active_low" if off_s == "1" else "active_high"
+                core.set_resets.append(TcdSetResetSpec(pin=rname, active_polarity=pol))
+                seen_rsts.add(rname)
+
+        raw_sc_attrs = design.attributes.get("scan_chains")
+        sc_attrs_map = raw_sc_attrs if isinstance(raw_sc_attrs, Mapping) else {}
 
         # Scan modes & chains
         for mkey, sm in (scan_modes or {}).items():
@@ -766,14 +814,27 @@ class TcdManager:
                 if ch.scan_enable and ch.scan_enable not in seen_se:
                     seen_se.add(ch.scan_enable)
                     mspec.scan_enables.append(TcdScanEnSpec(pin=ch.scan_enable))
+                sc_meta = sc_attrs_map.get(ch.name)
+                attr_len = (
+                    int(sc_meta["length"])
+                    if isinstance(sc_meta, Mapping) and sc_meta.get("length") is not None
+                    else None
+                )
+                ch_len = attr_len if attr_len is not None else len(ch.element_gate_ids)
+                clk_pin = ch.clock_domain or (
+                    str(sc_meta["clock_domain"])
+                    if isinstance(sc_meta, Mapping) and sc_meta.get("clock_domain")
+                    else None
+                )
                 mspec.chains.append(
                     TcdScanChainSpec(
                         chain_id=ch.name,
                         scan_in_pin=ch.scan_in,
                         scan_out_pin=ch.scan_out,
-                        length=len(ch.element_gate_ids),
+                        length=ch_len,
                         inversion=ch.inversion_count,
                         scan_enable_pin=ch.scan_enable,
+                        clock_pin=clk_pin,
                     )
                 )
             core.scan_modes[mkey] = mspec

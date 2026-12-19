@@ -218,12 +218,13 @@ def _eval_4val_gate(gate: FlatGate, in_vals: Sequence[str]) -> str:
     return "X"
 
 
-def _backward_unique_implications(gate: FlatGate, target_val: str, cur_vals: Mapping[int, str]) -> list[tuple[int, str]]:
+def _backward_unique_implications(gate: FlatGate, target_val: str, cur_vals: Mapping[int, str] | list[str]) -> list[tuple[int, str]]:
     """Deduce uniquely forced fanin values given ``gate = target_val`` (0 or 1)."""
     if target_val not in ("0", "1") or not gate.fanins:
         return []
     gt = gate.gate_type
     out: list[tuple[int, str]] = []
+    get_v = cur_vals.__getitem__ if isinstance(cur_vals, list) else (lambda k: cur_vals.get(k, "X"))
     if gt in (GateType.BUF, GateType.PO):
         out.append((gate.fanins[0], target_val))
     elif gt == GateType.INV:
@@ -236,17 +237,17 @@ def _backward_unique_implications(gate: FlatGate, target_val: str, cur_vals: Map
             out.append((fi, "0"))
     elif (gt == GateType.AND and target_val == "0") or (gt == GateType.NAND and target_val == "1"):
         # If all but one fanin are known "1", the lone remaining fanin must be "0".
-        non_one = [fi for fi in gate.fanins if cur_vals.get(fi, "X") != "1"]
+        non_one = [fi for fi in gate.fanins if get_v(fi) != "1"]
         if len(non_one) == 1:
             out.append((non_one[0], "0"))
     elif (gt == GateType.OR and target_val == "1") or (gt == GateType.NOR and target_val == "0"):
-        non_zero = [fi for fi in gate.fanins if cur_vals.get(fi, "X") != "0"]
+        non_zero = [fi for fi in gate.fanins if get_v(fi) != "0"]
         if len(non_zero) == 1:
             out.append((non_zero[0], "1"))
     elif gt in (GateType.XOR, GateType.XNOR):
-        unknown = [fi for fi in gate.fanins if cur_vals.get(fi, "X") not in ("0", "1")]
+        unknown = [fi for fi in gate.fanins if get_v(fi) not in ("0", "1")]
         if len(unknown) == 1:
-            known_par = sum(1 for fi in gate.fanins if fi != unknown[0] and cur_vals.get(fi) == "1") & 1
+            known_par = sum(1 for fi in gate.fanins if fi != unknown[0] and get_v(fi) == "1") & 1
             desired = int(target_val) ^ (1 if gt == GateType.XNOR else 0)
             out.append((unknown[0], str(desired ^ known_par)))
     return out
@@ -266,38 +267,46 @@ def _propagate_constants(
     seeds: Mapping[int, str],
 ) -> tuple[dict[int, str], set[tuple[int, str]]]:
     """Fixed-point forward + backward combinational propagation; also detects conflicts."""
-    vals: dict[int, str] = dict(seeds)
+    gates = flat_model.gates
+    vals: list[str] = ["X"] * len(gates)
+    assigned: list[int] = []
+    for k, v in seeds.items():
+        if vals[k] == "X":
+            assigned.append(k)
+        vals[k] = v
     conflicts: set[tuple[int, str]] = set()
     q: deque[int] = deque(seeds.keys())
 
     while q:
         gid = q.popleft()
-        g = flat_model.gates[gid]
+        g = gates[gid]
         # Forward update to fanouts
         for fo in g.fanouts:
-            fg = flat_model.gates[fo]
+            fg = gates[fo]
             if fg.gate_type in SEQUENTIAL_GATE_TYPES:
                 continue
-            eval_v = _eval_4val_gate(fg, [vals.get(fi, "X") for fi in fg.fanins])
+            eval_v = _eval_4val_gate(fg, [vals[fi] for fi in fg.fanins])
             if eval_v in ("0", "1"):
-                prev = vals.get(fo)
-                if prev is not None and prev != eval_v:
+                prev = vals[fo]
+                if prev != "X" and prev != eval_v:
                     conflicts.add((fo, eval_v))
-                elif prev is None:
+                elif prev == "X":
                     vals[fo] = eval_v
+                    assigned.append(fo)
                     q.append(fo)
 
         # Backward unique justification if g has a known 0/1 value
-        cur_v = vals.get(gid)
+        cur_v = vals[gid]
         if cur_v in ("0", "1") and g.gate_type not in SEQUENTIAL_GATE_TYPES and g.gate_type != GateType.PI:
             for bf, bv in _backward_unique_implications(g, cur_v, vals):
-                prev = vals.get(bf)
-                if prev is not None and prev != bv:
+                prev = vals[bf]
+                if prev != "X" and prev != bv:
                     conflicts.add((bf, bv))
-                elif prev is None:
+                elif prev == "X":
                     vals[bf] = bv
+                    assigned.append(bf)
                     q.append(bf)
-    return vals, conflicts
+    return {gid: vals[gid] for gid in assigned if vals[gid] != "X"}, conflicts
 
 
 # =============================================================================
@@ -486,11 +495,12 @@ class StaticLearningEngine:
 
         if opts.enabled and opts.discover_implications:
             seen_edges: set[tuple[int, str, int, str, str]] = set()
+            probe_cap = 32 if flat_model.gate_count > 1500 else 400
             candidates = [
                 g.gate_id
                 for g in flat_model.gates
                 if g.gate_id not in constants and g.gate_type != GateType.PO
-            ][:400]
+            ][:probe_cap]
 
             for gid in candidates:
                 if gid in constants:

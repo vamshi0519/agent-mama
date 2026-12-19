@@ -18,6 +18,7 @@ from agent_mama.core.models import (
     FlatGate,
     FlatModel,
     GateType,
+    PinDirection,
     ScanElement,
 )
 from agent_mama.dft.drc_engine import DrcContext, DrcFindingSpec
@@ -84,9 +85,11 @@ class ScannabilityReport:
             ns_cls = f" class={el.non_scan_class}" if el.non_scan_class else ""
             clk = el.clock_domain or "<unknown>"
             pdom = f" pwr={el.power_domain}" if el.power_domain else ""
+            ch = f" chain={el.chain_name}" if el.chain_name else ""
+            role = f" role={el.scan_role}" if el.scan_role else " role=scan"
             lines.append(
                 f"  {el.hier_instance} ({el.cell_name}): {status}{reason}{ns_cls} "
-                f"clk={clk}/{el.clock_edge}{pdom}"
+                f"{role.strip()} clk={clk} edge={el.clock_edge}{pdom}{ch} bits={el.bit_width}"
             )
         return "\n".join(lines)
 
@@ -126,10 +129,13 @@ class ScannabilityReport:
         """Render ``report_multibit_scan_cells`` summary."""
         if not self.multibit_cells:
             return "// No multi-bit scan cells detected."
-        lines = [f"// Multi-Bit Scan Cells ({len(self.multibit_cells)}):"]
-        for el in sorted(self.multibit_cells, key=lambda e: e.hier_instance):
+        by_inst: dict[str, ScanElement] = {}
+        for el in self.multibit_cells:
+            by_inst.setdefault(el.hier_instance, el)
+        lines = [f"// Multi-Bit Scan Cells ({len(by_inst)}):"]
+        for el in sorted(by_inst.values(), key=lambda e: e.hier_instance):
             status = "NON_SCAN" if el.is_non_scannable else "SCANNABLE"
-            lines.append(f"  {el.hier_instance} ({el.cell_name}): {status}")
+            lines.append(f"  {el.hier_instance} ({el.cell_name}): {status} bits={el.bit_width}")
         return "\n".join(lines)
 
 
@@ -336,6 +342,7 @@ class ScanElementClassifier:
             if not is_non_scan and gate.cell_name and "SDFF" not in cname.upper() and cdef and cdef.is_scan:
                 report.scan_cell_mapping[cdef.name] = cdef.name
 
+            bit_w = _cell_bit_width(cdef) if cdef is not None else 1
             el = ScanElement(
                 gate_id=seq_gid,
                 hier_instance=inst,
@@ -347,6 +354,7 @@ class ScanElementClassifier:
                 clock_domain=clk_dom,
                 clock_edge=clk_edge,
                 power_domain=pdom,
+                bit_width=bit_w,
             )
             report.all_elements[seq_gid] = el
             if is_non_scan:
@@ -469,11 +477,34 @@ class ScanElementClassifier:
         return False
 
 
+def _cell_bit_width(cdef: CellDef) -> int:
+    bw = int(cdef.attributes.get("bit_width") or 1)
+    if bw > 1:
+        return bw
+    data_outs = [
+        p
+        for p in cdef.pins.values()
+        if p.direction == PinDirection.OUTPUT
+        and not p.name.upper().startswith("QN")
+        and not p.is_scan_out
+        and not p.attr_dict().get("inverted")
+    ]
+    if len(data_outs) >= 2:
+        return len(data_outs)
+    nu = cdef.name.upper()
+    for tok, w in (("_2B", 2), ("_4B", 4), ("_8B", 8), ("MBFF2", 2), ("MSDFF2", 2), ("MBFF4", 4), ("MSDFF4", 4)):
+        if tok in nu:
+            return w
+    return 1
+
+
 def _is_multibit_cell(cdef: CellDef) -> bool:
-    if cdef.attributes.get("bit_width", 1) > 1 or cdef.attributes.get("multibit"):
+    if int(cdef.attributes.get("bit_width") or 1) > 1 or cdef.attributes.get("multibit"):
+        return True
+    if _cell_bit_width(cdef) > 1:
         return True
     nu = cdef.name.upper()
-    return any(tok in nu for tok in ("MBFF", "MBIT", "_2B", "_4B", "_8B"))
+    return any(tok in nu for tok in ("MBFF", "MSDFF", "MBIT", "_2B", "_4B", "_8B"))
 
 
 def _lacks_power_domain_compatible_scan(ctx: DrcContext, pdom: str, scan_eq: CellDef) -> bool:

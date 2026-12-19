@@ -11912,7 +11912,8 @@
       "min_prefix": "report_scan_m",
       "aliases": [],
       "contexts": [
-        "dft -scan"
+        "dft -scan",
+        "patterns -scan"
       ],
       "modes": [
         "analysis",

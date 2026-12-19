@@ -1,0 +1,58 @@
+Core(m093_pipe) {
+  DesignInfo {
+    design_name : m093_pipe;
+    design_id : occ;
+    top_module : m093_pipe;
+    occ_controllers : 1;
+  }
+  Scan {
+    module_type : occ;
+    ScanEn {
+      pin : se;
+      active_polarity : active_high;
+    }
+    Clock {
+      pin : fast_clk;
+      off_state : 0;
+      period : 2.0;
+    }
+    Clock {
+      pin : clk;
+      off_state : 0;
+      period : 20.0;
+    }
+    ClockOut {
+      pin : occ_clk_out_occ0;
+      source_clock : fast_clk;
+    }
+    Mode(internal) {
+      type : occ;
+      traceable : on;
+      ScanEn {
+        pin : se;
+        active_polarity : active_high;
+      }
+      Clock {
+        pin : fast_clk;
+        off_state : 0;
+        period : 2.0;
+      }
+      Clock {
+        pin : clk;
+        off_state : 0;
+        period : 20.0;
+      }
+      ClockOut {
+        pin : occ_clk_out_occ0;
+        source_clock : fast_clk;
+      }
+      ScanChain(c0) {
+        scan_in_pin : si;
+        scan_out_pin : so;
+        length : 1;
+        scan_enable_pin : se;
+        clock_pin : fast_clk;
+      }
+    }
+  }
+}

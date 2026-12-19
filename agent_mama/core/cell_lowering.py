@@ -641,38 +641,18 @@ class CellLoweringEngine:
         clk_pin = next((p for p in in_pins if p.is_clock), None)
         set_pin = next((p for p in in_pins if p.is_async_set), None)
         rst_pin = next((p for p in in_pins if p.is_async_reset), None)
-        si_pin = next((p for p in in_pins if p.is_scan_in), None)
+        si_pins = [p for p in in_pins if p.is_scan_in]
+        si_pin = si_pins[0] if si_pins else None
         se_pin = next((p for p in in_pins if p.is_scan_enable), None)
         data_candidates = [
             p
             for p in in_pins
-            if p not in (clk_pin, set_pin, rst_pin, si_pin, se_pin)
+            if p not in (clk_pin, set_pin, rst_pin, se_pin) and p not in si_pins
         ]
         d_pin = data_candidates[0] if data_candidates else None
 
-        # Determine data input D / scan mux
-        next_state = seq_meta.get("next_state") if isinstance(seq_meta, dict) else None
-        if cell.role == CellRole.SDFF and si_pin and se_pin and d_pin:
-            se_id = b.add_pi(se_pin.name)
-            if se_pin.attr_dict().get("active_low") or "inverted" in se_pin.attr_dict().get("signal_type", ""):
-                se_id = b.add_gate(GateType.INV, fanins=(se_id,))
-            si_id = b.add_pi(si_pin.name)
-            if "inverted" in si_pin.attr_dict().get("signal_type", ""):
-                si_id = b.add_gate(GateType.INV, fanins=(si_id,))
-            d_id = b.add_gate(
-                GateType.MUX,
-                fanins=(se_id, b.add_pi(d_pin.name), si_id),
-            )
-        elif next_state:
-            d_id = b.lower_boolean_ast(BooleanFunctionEvaluator(str(next_state)).ast)
-        elif d_pin:
-            d_id = b.add_pi(d_pin.name)
-        else:
-            d_id = b.add_tie0()
-
-        # Clock / enable
+        # Determine clock / async polarity shared across single-bit or multi-bit tray
         if clk_pin is None and data_candidates and cell.role in (CellRole.DLAT, CellRole.LOCKUP_LATCH):
-            # Latch enable fallback when 'clock' flag isn't set
             en_name = seq_meta.get("enable") if isinstance(seq_meta, dict) else None
             if en_name and en_name in b.input_nodes:
                 clk_id = b.input_nodes[en_name]
@@ -686,7 +666,6 @@ class CellLoweringEngine:
             clk_edge = "fall"
         clk_pol = -1 if clk_edge == "fall" else 1
 
-        # Async set & reset with active-low inversion
         set_id = b.add_tie0()
         if set_pin:
             raw_set = b.add_pi(set_pin.name)
@@ -706,6 +685,93 @@ class CellLoweringEngine:
         is_latch = cell.role in (CellRole.DLAT, CellRole.LOCKUP_LATCH) or bool(
             cell.attributes.get("is_latch")
         )
+
+        # Check for multi-bit tray (N >= 2 data/output lanes sharing CK/SE/async controls)
+        pos_q_outs = [
+            op
+            for op in out_pins
+            if not (
+                (op.function or "").strip().startswith(("!", "~"))
+                or (op.function or "").strip().endswith("'")
+                or op.attr_dict().get("inverted")
+                or op.name.upper().startswith("QN")
+                or op.is_scan_out and len(out_pins) > len(data_candidates)
+            )
+        ]
+        if (
+            not is_latch
+            and len(data_candidates) >= 2
+            and len(pos_q_outs) >= 2
+            and cell.role in (CellRole.DFF, CellRole.SDFF)
+        ):
+            tray_bits = min(len(data_candidates), len(pos_q_outs))
+            se_id: int | None = None
+            if cell.role == CellRole.SDFF and se_pin:
+                se_id = b.add_pi(se_pin.name)
+                if se_pin.attr_dict().get("active_low") or "inverted" in se_pin.attr_dict().get("signal_type", ""):
+                    se_id = b.add_gate(GateType.INV, fanins=(se_id,))
+            prev_seq_gate: int | None = None
+            last_seq_gate: int | None = None
+            for bit_idx in range(tray_bits):
+                bit_d = b.add_pi(data_candidates[bit_idx].name)
+                if cell.role == CellRole.SDFF and se_id is not None and si_pins:
+                    if len(si_pins) >= tray_bits:
+                        bit_si = b.add_pi(si_pins[bit_idx].name)
+                        if "inverted" in si_pins[bit_idx].attr_dict().get("signal_type", ""):
+                            bit_si = b.add_gate(GateType.INV, fanins=(bit_si,))
+                    elif bit_idx == 0:
+                        bit_si = b.add_pi(si_pins[0].name)
+                        if "inverted" in si_pins[0].attr_dict().get("signal_type", ""):
+                            bit_si = b.add_gate(GateType.INV, fanins=(bit_si,))
+                    else:
+                        assert prev_seq_gate is not None
+                        bit_si = prev_seq_gate
+                    d_mux = b.add_gate(GateType.MUX, fanins=(se_id, bit_d, bit_si))
+                else:
+                    d_mux = bit_d
+                bit_seq = b.add_gate(
+                    GateType.DFF,
+                    fanins=(d_mux, clk_id, set_id, rst_id),
+                    clock_polarity=clk_pol,
+                )
+                prev_seq_gate = bit_seq
+                last_seq_gate = bit_seq
+                b.add_po(pos_q_outs[bit_idx].name, bit_seq)
+
+            # Bind any dedicated SO / QN pins cleanly
+            for op in out_pins:
+                if op.name in b.output_nodes:
+                    continue
+                if op.is_scan_out or op.name.upper() in ("SO", "SOUT") and last_seq_gate is not None:
+                    b.add_po(op.name, last_seq_gate)
+                else:
+                    target_g = last_seq_gate if last_seq_gate is not None else b.add_tie0()
+                    fn = (op.function or "").strip()
+                    if fn.startswith(("!", "~")) or fn.endswith("'") or op.attr_dict().get("inverted"):
+                        target_g = b.add_gate(GateType.INV, fanins=(target_g,))
+                    b.add_po(op.name, target_g)
+            return
+
+        # Single-bit sequential cell lowering
+        next_state = seq_meta.get("next_state") if isinstance(seq_meta, dict) else None
+        if cell.role == CellRole.SDFF and si_pin and se_pin and d_pin:
+            se_id = b.add_pi(se_pin.name)
+            if se_pin.attr_dict().get("active_low") or "inverted" in se_pin.attr_dict().get("signal_type", ""):
+                se_id = b.add_gate(GateType.INV, fanins=(se_id,))
+            si_id = b.add_pi(si_pin.name)
+            if "inverted" in si_pin.attr_dict().get("signal_type", ""):
+                si_id = b.add_gate(GateType.INV, fanins=(si_id,))
+            d_id = b.add_gate(
+                GateType.MUX,
+                fanins=(se_id, b.add_pi(d_pin.name), si_id),
+            )
+        elif next_state:
+            d_id = b.lower_boolean_ast(BooleanFunctionEvaluator(str(next_state)).ast)
+        elif d_pin:
+            d_id = b.add_pi(d_pin.name)
+        else:
+            d_id = b.add_tie0()
+
         seq_gate = b.add_gate(
             GateType.DLAT if is_latch else GateType.DFF,
             fanins=(d_id, clk_id, set_id, rst_id),

@@ -1030,6 +1030,7 @@ class ScanElement:
     chain_name: str | None = None
     chain_position: int | None = None
     lockup_after: bool = False
+    bit_width: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1046,6 +1047,7 @@ class ScanElement:
             "chain_name": self.chain_name,
             "chain_position": self.chain_position,
             "lockup_after": self.lockup_after,
+            "bit_width": self.bit_width,
         }
 
     @classmethod
@@ -1064,6 +1066,7 @@ class ScanElement:
             chain_name=raw.get("chain_name"),
             chain_position=raw.get("chain_position"),
             lockup_after=bool(raw.get("lockup_after", False)),
+            bit_width=int(raw.get("bit_width", 1)),
         )
 
 
@@ -1317,14 +1320,17 @@ class Pattern:
     capture_clocks: tuple[str, ...] = ()
     procedure_name: str | None = None
     cycles: int = 1
+    frames: tuple[dict[str, Any], ...] = ()
     comment: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.pattern_type, PatternType):
             self.pattern_type = PatternType(self.pattern_type)
+        if self.frames and not isinstance(self.frames, tuple):
+            self.frames = tuple(dict(fr) for fr in self.frames)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "pattern_id": self.pattern_id,
             "pattern_type": self.pattern_type.value,
             "pi_values": self.pi_values,
@@ -1336,6 +1342,9 @@ class Pattern:
             "cycles": self.cycles,
             "comment": self.comment,
         }
+        if self.frames:
+            out["frames"] = [dict(fr) for fr in self.frames]
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Pattern:
@@ -1349,6 +1358,7 @@ class Pattern:
             capture_clocks=tuple(str(c) for c in raw.get("capture_clocks", ())),
             procedure_name=raw.get("procedure_name"),
             cycles=int(raw.get("cycles", 1)),
+            frames=tuple(dict(fr) for fr in raw.get("frames", ())),
             comment=raw.get("comment"),
         )
 

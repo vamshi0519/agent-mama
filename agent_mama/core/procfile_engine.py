@@ -1219,17 +1219,33 @@ def generate_procfile_from_design(
         elif meta.get("signal_type") in ("test_enable", "mode_enable"):
             mode_enables[sname] = str(meta.get("active_polarity", "1"))
 
+    sc_attrs = design.attributes.get("scan_chains", {}) if design is not None else {}
+    rst_forces: list[ForceStmt] = []
+    if design is not None:
+        raw_rsts = design.attributes.get("async_reset_signals")
+        if isinstance(raw_rsts, Mapping):
+            for rname, rmeta in sorted(raw_rsts.items()):
+                off_s = str(rmeta.get("off_state", "0")) if isinstance(rmeta, Mapping) else "0"
+                rst_forces.append(ForceStmt(pin=str(rname), value=off_s))
+
     for sm in (scan_modes or {}).values():
         for mk, mv in sm.mode_enable.items():
             mode_enables.setdefault(mk, mv)
         for ch in sm.chains:
-            max_len = max(max_len, max(1, ch.length))
+            attr_len = 0
+            if isinstance(sc_attrs, Mapping) and isinstance(sc_attrs.get(ch.name), Mapping):
+                attr_len = int(sc_attrs[ch.name].get("length") or 0)
+            max_len = max(max_len, max(1, ch.length, attr_len))
             if ch.scan_in not in scan_ins:
                 scan_ins.append(ch.scan_in)
             if ch.scan_out not in scan_outs:
                 scan_outs.append(ch.scan_out)
             if ch.scan_enable and ch.scan_enable not in scan_ens:
                 scan_ens[ch.scan_enable] = "1"
+
+    if core is not None:
+        for ch in [*core.ungrouped_chains, *(c for m in core.scan_modes.values() for c in m.chains)]:
+            max_len = max(max_len, ch.length)
 
     clk_init_forces = [ForceStmt(pin=c, value=p.off_state) for c, p in pulses.items()]
     mode_forces = [ForceStmt(pin=mp, value=mv) for mp, mv in sorted(mode_enables.items())]
@@ -1240,12 +1256,13 @@ def generate_procfile_from_design(
     doc.procedures["test_setup"] = ProcedureSpec(
         name="test_setup",
         timeplate_name=timeplate_name,
-        statements=[CycleStmt(actions=tuple([*clk_init_forces, *mode_forces]))],
+        statements=[CycleStmt(actions=tuple([*clk_init_forces, *rst_forces, *mode_forces]))],
     )
 
     # 2. shift
     shift_actions: list[ForceStmt | MeasureStmt | PulseStmt] = [
         *se_on_forces,
+        *rst_forces,
         *[ForceStmt(pin=si, value="X") for si in (scan_ins or ["_si"])],
         *[MeasureStmt(pin=so, value="X") for so in (scan_outs or ["_so"])],
         *[PulseStmt(pin=c) for c in pulses],
@@ -1261,22 +1278,31 @@ def generate_procfile_from_design(
         name="load_unload",
         timeplate_name=timeplate_name,
         statements=[
-            CycleStmt(actions=tuple([*clk_init_forces, *mode_forces, *se_on_forces])),
+            CycleStmt(actions=tuple([*clk_init_forces, *rst_forces, *mode_forces, *se_on_forces])),
             ApplyStmt(target="shift", count=max_len),
         ],
     )
 
-    # 4. capture
-    cap_actions: list[ForceStmt | MeasureStmt | PulseStmt] = [
-        *se_off_forces,
-        ForceStmt(pin="_pi", value="X"),
-        MeasureStmt(pin="_po", value="X"),
-        *[PulseStmt(pin=c) for c in pulses],
-    ]
+    # 4. capture (pulse at most one clock per cycle to avoid P9 multi-signal capture conflict)
+    if pulses:
+        cap_cycles = [
+            CycleStmt(
+                actions=tuple(
+                    [*se_off_forces, *rst_forces, *mode_forces, ForceStmt(pin="_pi", value="X"), MeasureStmt(pin="_po", value="X"), PulseStmt(pin=c)]
+                )
+            )
+            for c in pulses
+        ]
+    else:
+        cap_cycles = [
+            CycleStmt(
+                actions=tuple([*se_off_forces, *rst_forces, *mode_forces, ForceStmt(pin="_pi", value="X"), MeasureStmt(pin="_po", value="X")])
+            )
+        ]
     doc.procedures["capture"] = ProcedureSpec(
         name="capture",
         timeplate_name=timeplate_name,
-        statements=[CycleStmt(actions=tuple(cap_actions))],
+        statements=cap_cycles,
     )
 
     # 5. test_end

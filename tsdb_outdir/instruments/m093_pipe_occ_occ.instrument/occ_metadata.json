@@ -1,0 +1,33 @@
+{
+  "design_name": "m093_pipe",
+  "controllers": [
+    {
+      "controller_id": "occ0",
+      "style": "mini",
+      "target_clock": "clk",
+      "fast_clock": "fast_clk",
+      "slow_clock": "clk",
+      "clock_out": "occ_clk_out_occ0",
+      "scan_enable": "se",
+      "test_mode": "occ_bypass",
+      "fast_capture_enable": "fast_capture_en",
+      "capture_trigger": "occ_cap_trig",
+      "pll_cycles": 2,
+      "fast_period_ps": 2000,
+      "slow_period_ps": 20000,
+      "scan_enable_polarity": "active_high",
+      "test_mode_polarity": "active_high",
+      "module_name": "m093_pipe_occ_occ0",
+      "instance_name": "u_occ_occ0",
+      "intercepted_sinks": 2
+    }
+  ],
+  "inserted_modules": [
+    "m093_pipe_occ_occ0"
+  ],
+  "inserted_instances": [
+    "u_occ_occ0"
+  ],
+  "intercepted_sinks": 2,
+  "module_type": "occ"
+}

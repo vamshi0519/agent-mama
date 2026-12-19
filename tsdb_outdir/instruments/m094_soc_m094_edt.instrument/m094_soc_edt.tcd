@@ -1,0 +1,113 @@
+Core(m094_soc) {
+  DesignInfo {
+    design_name : m094_soc;
+    design_id : m094;
+    top_module : m094_soc;
+    edt_instance : edt_inst_0;
+  }
+  Scan {
+    module_type : block;
+    ScanEn {
+      pin : se;
+      active_polarity : active_high;
+    }
+    Clock {
+      pin : clk;
+      off_state : 0;
+    }
+    Mode(edt) {
+      type : edt;
+      traceable : on;
+      ModeEn {
+        pin : edt_bypass;
+        polarity : active_low;
+      }
+      ScanEn {
+        pin : se;
+        active_polarity : active_high;
+      }
+      ScanChain(edt_int_0) {
+        scan_in_pin : edt_int_si_0;
+        scan_out_pin : edt_int_so_0;
+        length : 2;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+      ScanChain(edt_int_1) {
+        scan_in_pin : edt_int_si_1;
+        scan_out_pin : edt_int_so_1;
+        length : 2;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+      ScanChain(edt_int_2) {
+        scan_in_pin : edt_int_si_2;
+        scan_out_pin : edt_int_so_2;
+        length : 2;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+      ScanChain(edt_int_3) {
+        scan_in_pin : edt_int_si_3;
+        scan_out_pin : edt_int_so_3;
+        length : 2;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+      ScanChain(edt_int_4) {
+        scan_in_pin : edt_int_si_4;
+        scan_out_pin : edt_int_so_4;
+        length : 2;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+      ScanChain(edt_int_5) {
+        scan_in_pin : edt_int_si_5;
+        scan_out_pin : edt_int_so_5;
+        length : 2;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+      ScanChain(edt_int_6) {
+        scan_in_pin : edt_int_si_6;
+        scan_out_pin : edt_int_so_6;
+        length : 2;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+      ScanChain(edt_int_7) {
+        scan_in_pin : edt_int_si_7;
+        scan_out_pin : edt_int_so_7;
+        length : 2;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+    }
+    Mode(edt_bypass) {
+      type : internal;
+      traceable : on;
+      ModeEn {
+        pin : edt_bypass;
+        polarity : active_high;
+      }
+      ScanEn {
+        pin : se;
+        active_polarity : active_high;
+      }
+      ScanChain(edt_bypass_0) {
+        scan_in_pin : edt_channels_in_0;
+        scan_out_pin : edt_channels_out_0;
+        length : 8;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+      ScanChain(edt_bypass_1) {
+        scan_in_pin : edt_channels_in_1;
+        scan_out_pin : edt_channels_out_1;
+        length : 8;
+        scan_enable_pin : se;
+        clock_pin : clk;
+      }
+    }
+  }
+}

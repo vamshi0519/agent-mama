@@ -6,13 +6,14 @@ Must not import ``agent_mama.agents`` or ``agent_mama.ui``.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from fnmatch import fnmatch
 from pathlib import Path
 import sys
-from typing import Any, TextIO
+from typing import Any, Callable, Iterable, TextIO
 
 from agent_mama import __app_name__, __version__
 from agent_mama.core.models import (
@@ -140,6 +141,21 @@ class TranscriptLogger:
         self._timestamps = timestamps
         self._logfile_path: Path | None = None
         self._file_handle: TextIO | None = None
+        self._history: deque[str] = deque(maxlen=2000)
+        self._listeners: list[Callable[[str], None]] = []
+
+    @property
+    def history(self) -> tuple[str, ...]:
+        """Return recent transcript lines recorded during this session."""
+        return tuple(self._history)
+
+    def add_listener(self, callback: Callable[[str], None]) -> None:
+        if callback not in self._listeners:
+            self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[str], None]) -> None:
+        if callback in self._listeners:
+            self._listeners.remove(callback)
 
     @property
     def screen_display(self) -> bool:
@@ -193,6 +209,12 @@ class TranscriptLogger:
 
     def _write_line(self, text: str, *, to_screen: bool = True) -> None:
         line = text if text.endswith("\n") else f"{text}\n"
+        self._history.append(line.rstrip("\n"))
+        for cb in list(self._listeners):
+            try:
+                cb(line.rstrip("\n"))
+            except Exception:
+                pass
         if to_screen and self._screen_display:
             out = self._emit_target_stream()
             out.write(line)

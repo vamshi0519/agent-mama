@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "design_name": "wsp_soc",
+  "design_id": "ijtag",
+  "instrument_type": "ijtag",
+  "raw_instrument_type": "ijtag",
+  "context": "dft -ijtag",
+  "created_at": "2026-12-19T11:11:11+00:00",
+  "plugin_id": "ijtag",
+  "summary": "Inserted IjtagNetwork (2 SIB(s), 2 TDR(s), tap=False) for 'wsp_soc'.",
+  "use_tap": false,
+  "tap_instance": null,
+  "sib_instances": [
+    "u_sib_s_a",
+    "u_sib_s_b"
+  ],
+  "tdr_instances": [
+    "u_tdr_reg_a",
+    "u_tdr_reg_b"
+  ],
+  "ir_width": 4,
+  "ijtag_opcode": 5,
+  "spec": {
+    "design_name": "wsp_soc",
+    "tap_name": "main",
+    "ir_width": 4,
+    "ijtag_opcode": 5,
+    "use_tap": false,
+    "sibs": [
+      {
+        "sib_id": "s_a",
+        "kind": "sti",
+        "registers": [
+          {
+            "reg_id": "reg_a",
+            "width": 4,
+            "reset_value": 0,
+            "read_only_loopback": false
+          }
+        ],
+        "children": []
+      },
+      {
+        "sib_id": "s_b",
+        "kind": "sri",
+        "registers": [
+          {
+            "reg_id": "reg_b",
+            "width": 3,
+            "reset_value": 0,
+            "read_only_loopback": false
+          }
+        ],
+        "children": []
+      }
+    ],
+    "top_registers": []
+  }
+}

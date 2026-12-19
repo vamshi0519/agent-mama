@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import math
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from agent_mama.core.library_parser import CellLibraryRegistry
@@ -20,6 +21,7 @@ from agent_mama.core.models import (
     CellRole,
     DesignIR,
     FlatModel,
+    GateType,
     Instance,
     ModuleDef,
     Net,
@@ -29,9 +31,20 @@ from agent_mama.core.models import (
     ScanElement,
     ScanMode,
 )
+from agent_mama.core.procfile_engine import format_procfile, generate_procfile_from_design
+from agent_mama.core.scandef_param import ScanDefManager
+from agent_mama.core.tcd_engine import TcdManager
+from agent_mama.core.verilog_writer import WriteDesignOptions, decompile_design
 from agent_mama.dft.drc_engine import DrcContext
 from agent_mama.dft.drc_rules_scan import ScanElementClassifier, ScannabilityReport
-from agent_mama.dft.drc_rules_trace import ScanChainTracer, ScanSegmentSpec
+from agent_mama.dft.drc_rules_trace import (
+    ScanChainTracer,
+    ScanSegmentSpec,
+    _eval_4val_comb,
+    _resolve_gate_id,
+    _strip_bus,
+    _trace_through_buffers,
+)
 from agent_mama.dft.testability_fixer import (
     _ensure_signal_in_module,
     _ensure_top_input_port,
@@ -215,6 +228,23 @@ class SiPipeliningOptions:
         return asdict(self)
 
 
+@dataclass(slots=True)
+class MultibitScanOptions:
+    """Multi-bit flop tray stitching options (``set_multibit_scan_options``)."""
+
+    enabled: bool = True
+    internal_stitch: bool = True
+    split_multibit: bool = False
+    max_tray_bits: int = 8
+
+    def __post_init__(self) -> None:
+        if self.max_tray_bits < 1:
+            raise TessentCommandError("Invalid -max_tray_bits; must be >= 1.", code="CMD-005")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass(frozen=True, slots=True)
 class VirtualChainElement:
     """Ordered member inside a planned virtual scan chain."""
@@ -251,6 +281,7 @@ class VirtualChainSpec:
     power_domains: tuple[str, ...] = ()
     predicted_lockups: int = 0
     split_key: str = ""
+    is_preserved: bool = False
 
     @property
     def length(self) -> int:
@@ -270,6 +301,7 @@ class VirtualChainSpec:
             "power_domains": list(self.power_domains),
             "predicted_lockups": self.predicted_lockups,
             "split_key": self.split_key,
+            "is_preserved": self.is_preserved,
             "elements": [e.to_dict() for e in self.elements],
         }
 
@@ -316,10 +348,11 @@ class ScanPlanReport:
             edges = ",".join(ch.clock_edges) or "<none>"
             pwrs = ",".join(ch.power_domains)
             pwr_part = f" pwr={pwrs}" if pwrs else ""
+            status = "PRESERVED" if ch.is_preserved else "PLANNED"
             lines.append(
                 f"  Chain {ch.name} (mode={ch.mode_name}, family={ch.family_name}): "
                 f"len={ch.length} SI={ch.scan_in} SO={ch.scan_out} SE={ch.scan_enable} "
-                f"clks={clks} edges={edges}{pwr_part} lockups={ch.predicted_lockups}"
+                f"clks={clks} edges={edges}{pwr_part} lockups={ch.predicted_lockups} status={status}"
             )
             if verbose:
                 seq = " -> ".join(
@@ -376,12 +409,14 @@ class ScanChainPlanner:
         signal_templates: ScanSignalTemplates | None = None,
         lockup_options: LockupOptions | None = None,
         si_pipelining: SiPipeliningOptions | None = None,
+        multibit_options: MultibitScanOptions | None = None,
     ) -> None:
         self.options = options or ScanInsertionOptions()
         self.scan_enable = scan_enable or ScanEnableSpec()
         self.signal_templates = signal_templates or ScanSignalTemplates()
         self.lockup_options = lockup_options or LockupOptions()
         self.si_pipelining = si_pipelining or SiPipeliningOptions()
+        self.multibit_options = multibit_options or MultibitScanOptions()
         self.families: dict[str, ScanChainFamilySpec] = {}
         self.scan_pins: dict[str, ScanPinMapping] = {}
 
@@ -436,9 +471,22 @@ class ScanChainPlanner:
         if fm is None or design is None:
             return report
 
+        # Discover pre-existing traced scan chains (incremental insertion support)
+        preserved_by_mode, covered_gids, covered_insts = _discover_preexisting_chains(
+            ctx, cls_rep=cls_rep, seg_map=dict(segments or {})
+        )
+
         candidates = [
-            el for el in cls_rep.scannable_elements if not el.is_non_scannable and el.scan_role != "lockup"
+            el
+            for el in cls_rep.scannable_elements
+            if not el.is_non_scannable
+            and el.scan_role != "lockup"
+            and el.gate_id not in covered_gids
+            and el.hier_instance not in covered_insts
         ]
+        if not self.multibit_options.enabled:
+            mb_insts = {el.hier_instance for el in cls_rep.multibit_cells}
+            candidates = [el for el in candidates if el.hier_instance not in mb_insts]
         inst_attrs = _collect_extended_instance_attrs(design)
         seg_map = dict(segments or {})
         report.total_segments = len(seg_map)
@@ -451,6 +499,9 @@ class ScanChainPlanner:
 
         for mode_name, mode in target_modes.items():
             mode_plan = VirtualScanModePlan(mode_name=mode_name, is_internal=mode.is_internal)
+            pre_specs = preserved_by_mode.get(mode_name, [])
+            mode_plan.chains.extend(pre_specs)
+            used_names = {c.name for c in pre_specs}
             fam_names = list(mode.chain_families) if mode.chain_families else (list(self.families.keys()) or ["default"])
 
             # Filter elements per family if custom families declare filter_pattern
@@ -475,7 +526,7 @@ class ScanChainPlanner:
                 if fn == "default" and not slice_els:
                     family_slices[idx_s] = (fn, fspec, rem)
 
-            chain_global_idx = 0
+            chain_global_idx = len(pre_specs)
             for fn, fspec, slice_els in family_slices:
                 if not slice_els:
                     continue
@@ -497,7 +548,10 @@ class ScanChainPlanner:
                     templates=self.signal_templates,
                     pin_map=self.scan_pins,
                     start_idx=chain_global_idx,
+                    reserved_names=used_names,
                 )
+                for pc in planned_chains:
+                    used_names.add(pc.name)
                 mode_plan.chains.extend(planned_chains)
 
             report.mode_plans[mode_name] = mode_plan
@@ -508,6 +562,93 @@ class ScanChainPlanner:
 # =============================================================================
 # Internal Helpers
 # =============================================================================
+
+
+def _discover_preexisting_chains(
+    ctx: DrcContext,
+    *,
+    cls_rep: ScannabilityReport,
+    seg_map: Mapping[str, ScanSegmentSpec],
+) -> tuple[dict[str, list[VirtualChainSpec]], set[int], set[str]]:
+    """Trace pre-existing ``add_scan_chains`` in ``ctx`` to preserve them during incremental insertion."""
+    preserved_by_mode: dict[str, list[VirtualChainSpec]] = {}
+    covered_gids: set[int] = set()
+    covered_insts: set[str] = set()
+    design = ctx.design
+    if design is None or ctx.flat_model is None:
+        return preserved_by_mode, covered_gids, covered_insts
+
+    sc_attr = design.attributes.get("scan_chains")
+    has_explicit_chains = any(m.chains for m in ctx.scan_modes.values()) or (
+        isinstance(sc_attr, Mapping) and len(sc_attr) > 0
+    )
+    if not has_explicit_chains:
+        return preserved_by_mode, covered_gids, covered_insts
+
+    # Map gate_id -> ScanElement for domain/edge/cell lookup
+    el_by_gid = {el.gate_id: el for el in cls_rep.scannable_elements}
+    # Determine which scan mode owns each registered chain name
+    chain_mode_map: dict[str, str] = {}
+    for mname, mode in ctx.scan_modes.items():
+        for sc in mode.chains:
+            chain_mode_map[sc.name] = mname
+    if isinstance(sc_attr, Mapping):
+        for cname, meta in sc_attr.items():
+            if cname not in chain_mode_map and isinstance(meta, Mapping) and meta.get("mode_name"):
+                chain_mode_map[cname] = str(meta["mode_name"])
+
+    trace_res = ScanChainTracer().trace(ctx)
+
+    for cname, rep in sorted(trace_res.chain_reports.items()):
+        if not rep.trace_complete or not rep.traced_gate_ids:
+            continue
+        mname = chain_mode_map.get(cname, next(iter(ctx.scan_modes), "internal"))
+        els: list[VirtualChainElement] = []
+        for gid in rep.traced_gate_ids:
+            covered_gids.add(gid)
+            se_el = el_by_gid.get(gid)
+            if se_el is not None:
+                covered_insts.add(se_el.hier_instance)
+                els.append(
+                    VirtualChainElement(
+                        gate_id=gid,
+                        hier_instance=se_el.hier_instance,
+                        cell_name=se_el.cell_name,
+                        clock_domain=se_el.clock_domain or "clk",
+                        clock_edge=se_el.clock_edge or "posedge",
+                        power_domain=se_el.power_domain,
+                    )
+                )
+            else:
+                g = ctx.flat_model.gates[gid] if 0 <= gid < len(ctx.flat_model.gates) else None
+                hname = g.hier_instance if g else f"gate_{gid}"
+                covered_insts.add(hname)
+                els.append(
+                    VirtualChainElement(
+                        gate_id=gid,
+                        hier_instance=hname,
+                        cell_name=g.cell_name if g else "",
+                        clock_domain="clk",
+                        clock_edge="posedge",
+                    )
+                )
+        vspec = VirtualChainSpec(
+            name=cname,
+            mode_name=mname,
+            family_name="preserved",
+            scan_in=rep.scan_in,
+            scan_out=rep.scan_out,
+            scan_enable=rep.scan_enable or "scan_en",
+            elements=els,
+            clock_domains=rep.clock_domains or tuple(dict.fromkeys(e.clock_domain for e in els)),
+            clock_edges=tuple(dict.fromkeys(e.clock_edge for e in els)),
+            predicted_lockups=rep.lockup_count,
+            split_key="preserved",
+            is_preserved=True,
+        )
+        preserved_by_mode.setdefault(mname, []).append(vspec)
+
+    return preserved_by_mode, covered_gids, covered_insts
 
 
 def _lookup_inst(design: DesignIR, hier_inst: str) -> Instance | None:
@@ -675,18 +816,24 @@ def _build_alloc_units(
             )
         )
 
+    mb_groups: dict[str, list[ScanElement]] = {}
     for el in elements:
         if el.gate_id in used_gids:
             continue
-        ext = inst_attrs.get(el.hier_instance, {})
-        ve = _to_virtual_element(el, ext)
+        mb_groups.setdefault(el.hier_instance, []).append(el)
+
+    for hier_inst, grp in mb_groups.items():
+        grp.sort(key=lambda e: e.gate_id)
+        ext = inst_attrs.get(hier_inst, {})
+        ves = [_to_virtual_element(e, ext) for e in grp]
+        first = grp[0]
         units.append(
             _AllocUnit(
-                elements=[ve],
-                split_key=_element_split_key(el, ext, opts),
-                clock_domain=ve.clock_domain,
-                clock_edge=ve.clock_edge,
-                sort_name=ve.hier_instance,
+                elements=ves,
+                split_key=_element_split_key(first, ext, opts),
+                clock_domain=ves[0].clock_domain,
+                clock_edge=ves[0].clock_edge,
+                sort_name=hier_inst,
                 is_segment=False,
             )
         )
@@ -730,6 +877,7 @@ def _partition_and_order_units(
     templates: ScanSignalTemplates,
     pin_map: Mapping[str, ScanPinMapping],
     start_idx: int,
+    reserved_names: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[VirtualChainSpec], int]:
     buckets: dict[tuple[str | None, ...], list[_AllocUnit]] = {}
     for u in units:
@@ -815,6 +963,9 @@ def _partition_and_order_units(
                 )
 
             cname = f"{family_name}_c{idx}" if family_name != "default" else f"chain_{idx}"
+            while cname in reserved_names:
+                idx += 1
+                cname = f"{family_name}_c{idx}" if family_name != "default" else f"chain_{idx}"
             pm = pin_map.get(cname) or pin_map.get(str(idx))
             si_default = (
                 f"{family_spec.si_template}{idx}"
@@ -871,21 +1022,33 @@ class ScanInsertionResult:
     """Summary of FF-to-SDFF replacement and hierarchical/multi-mode chain stitching."""
 
     replaced_flops: int = 0
+    preserved_chains: int = 0
     preserved_segments: int = 0
     preserved_hard_modules: int = 0
+    multibit_trays_converted: int = 0
     stitched_chains: int = 0
     stitched_modes: int = 0
     mode_muxes_inserted: int = 0
     shared_so_muxes_inserted: int = 0
+    lockups_inserted: int = 0
+    lockup_latches_inserted: int = 0
+    lockup_flops_inserted: int = 0
+    pipeline_flops_inserted: int = 0
+    si_pipeline_flops_inserted: int = 0
+    so_pipeline_flops_inserted: int = 0
     ports_added: list[str] = field(default_factory=list)
     stitched_chain_names: list[str] = field(default_factory=list)
     stitched_segment_names: list[str] = field(default_factory=list)
+    inserted_lockup_instances: list[str] = field(default_factory=list)
+    inserted_pipeline_instances: list[str] = field(default_factory=list)
 
     def format_summary(self) -> str:
         return (
             f"replaced_flops={self.replaced_flops}, stitched_chains={self.stitched_chains}, "
-            f"stitched_modes={self.stitched_modes}, segments_preserved={self.preserved_segments}, "
-            f"mode_muxes={self.mode_muxes_inserted}, shared_so_muxes={self.shared_so_muxes_inserted}"
+            f"stitched_modes={self.stitched_modes}, preserved_chains={self.preserved_chains}, "
+            f"segments_preserved={self.preserved_segments}, multibit_trays={self.multibit_trays_converted}, "
+            f"mode_muxes={self.mode_muxes_inserted}, shared_so_muxes={self.shared_so_muxes_inserted}, "
+            f"lockups={self.lockups_inserted}, pipeline_flops={self.pipeline_flops_inserted}"
         )
 
 
@@ -918,13 +1081,14 @@ class ScanInserter:
         si_connections: Sequence[str] = (),
         so_connections: Sequence[str] = (),
         existing_plan: ScanPlanReport | None = None,
+        drc_context: DrcContext | None = None,
     ) -> ScanInsertionResult:
         res = ScanInsertionResult()
         top_mod = design.get_top_module()
         before_ports = set(top_mod.ports.keys())
         seg_map = dict(segments or {})
 
-        drc_ctx = DrcContext(
+        drc_ctx = drc_context or DrcContext(
             design=design,
             flat_model=flat_model,
             cell_registry=cell_registry,
@@ -935,29 +1099,32 @@ class ScanInserter:
         if not all_planned:
             return res
 
-        # 0. Apply explicit -si_connections / -so_connections overrides per chain index
-        _apply_io_connection_overrides(all_planned, si_connections, so_connections)
+        new_planned = [c for c in all_planned if not c.is_preserved]
+
+        # 0. Apply explicit -si_connections / -so_connections overrides per newly stitched chain index
+        _apply_io_connection_overrides(new_planned, si_connections, so_connections)
 
         # 1. Identify hard modules / dont_touch blocks & segment member instances
         hard_insts, hard_mods = _collect_hard_blocks(design)
         res.preserved_hard_modules = len(hard_mods)
         seg_member_insts: set[str] = set()
-        for ch in all_planned:
+        for ch in new_planned:
             for el in ch.elements:
                 if el.segment_name:
                     seg_member_insts.add(el.hier_instance)
 
-        # 2. Allocate top-level SI/SO/SE ports on top_mod
-        _allocate_top_scan_ports(design, top_mod, all_planned)
+        # 2. Allocate top-level SI/SO/SE ports on top_mod for newly stitched chains
+        _allocate_top_scan_ports(design, top_mod, new_planned)
 
-        # 3. Replace non-scan DFFs with library SDFF equivalents (skipping segments & hard blocks)
+        # 3. Replace non-scan DFFs with library SDFF equivalents (skipping preserved chains, segments & hard blocks)
         replaced_set: set[str] = set()
+        mb_set: set[str] = set()
         endpoints: dict[str, _Endpoint] = {}
         counter = int(design.attributes.get("_scan_edit_counter", 1))
         mux_cell, mux_in0, mux_in1, mux_sel, mux_out = _resolve_mux_cell(cell_registry)
         buf_cell, buf_in, buf_out = _resolve_buf_cell(cell_registry)
 
-        for ch in all_planned:
+        for ch in new_planned:
             for el in ch.elements:
                 ep_key = f"seg:{el.segment_name}" if el.segment_name else f"cell:{el.hier_instance}"
                 if ep_key in endpoints:
@@ -981,17 +1148,21 @@ class ScanInserter:
                 if mod.name in hard_mods or mod.is_blackbox:
                     continue
 
-                si_pin, se_pin, q_pin, was_replaced, counter = _convert_or_prepare_sdff(
+                si_pin, se_pin, q_pin, was_replaced, is_mb, counter = _convert_or_prepare_sdff(
                     design=design,
                     mod=mod,
                     inst=inst,
                     se_signal=ch.scan_enable,
                     cell_registry=cell_registry,
                     idx=counter,
+                    internal_stitch=planner.multibit_options.internal_stitch,
                 )
                 if was_replaced and el.hier_instance not in replaced_set:
                     replaced_set.add(el.hier_instance)
                     res.replaced_flops += 1
+                if is_mb and el.hier_instance not in mb_set:
+                    mb_set.add(el.hier_instance)
+                    res.multibit_trays_converted += 1
                 q_ref = inst.connections[q_pin]
                 endpoints[ep_key] = _Endpoint(
                     key=ep_key,
@@ -1004,26 +1175,173 @@ class ScanInserter:
                     gate_id=el.gate_id,
                 )
 
-        # 4. Collect per-mode SI predecessors & per-SO tail drivers
+        # 4. Collect per-mode SI predecessors & per-SO tail drivers (with lockups & SI/SO pipelining)
         dst_mode_sources: dict[tuple[str, str], list[tuple[str, ModuleDef, tuple[BitRef, ...], _Endpoint]]] = {}
         so_mode_tails: dict[str, list[tuple[str, ModuleDef, tuple[BitRef, ...], str]]] = {}
 
+        lockup_opts = planner.lockup_options
+        pipe_opts = planner.si_pipelining
+        lockup_spec = _resolve_lockup_cell(cell_registry, lockup_opts.lockup_cell_type)
+        pipe_spec = _resolve_pipeline_flop_cell(cell_registry, pipe_opts.pipeline_type)
+        lockup_cache: dict[tuple[Any, ...], tuple[ModuleDef, tuple[BitRef, ...]]] = {}
+        chain_metrics: dict[str, tuple[int, int, int]] = {}
+
         for mname, mplan in plan.mode_plans.items():
             for ch in mplan.chains:
-                hops = _unique_chain_endpoints(ch, endpoints)
-                if not hops:
+                if ch.is_preserved:
+                    continue
+                hop_groups = _unique_chain_hop_groups(ch, endpoints)
+                if not hop_groups:
                     continue
                 si_ref = _port_name_to_bitref(top_mod, ch.scan_in)
                 prev_mod, prev_ref = top_mod, si_ref
-                for hop in hops:
+                prev_el: VirtualChainElement | None = None
+                prev_clk_mod: ModuleDef = top_mod
+                prev_clk_ref: tuple[BitRef, ...] | None = None
+                has_launch_stage = False
+                chain_lockups = 0
+                chain_si_pipes = 0
+                chain_so_pipes = 0
+
+                # Resolve first scan cell's clock as default SI pipeline shift clock
+                first_ep, first_els = hop_groups[0]
+                head_clk_mod, head_clk_ref, head_clk_name = _endpoint_clock_ref(
+                    design, first_ep, first_els[0], seg_map, cell_registry
+                )
+
+                # 4a. Optional SI head pipeline stage(s)
+                if pipe_opts.si_stages > 0:
+                    prev_mod, prev_ref, counter, added_names = _insert_pipeline_stages(
+                        design=design,
+                        target_mod=top_mod,
+                        src_mod=prev_mod,
+                        src_ref=prev_ref,
+                        clk_mod=head_clk_mod,
+                        clk_ref=head_clk_ref,
+                        stage_count=pipe_opts.si_stages,
+                        pipe_spec=pipe_spec,
+                        buf_cell=buf_cell,
+                        buf_in=buf_in,
+                        buf_out=buf_out,
+                        prefix="ts_si_pipe",
+                        idx=counter,
+                    )
+                    res.pipeline_flops_inserted += len(added_names)
+                    res.si_pipeline_flops_inserted += len(added_names)
+                    res.inserted_pipeline_instances.extend(added_names)
+                    chain_si_pipes = len(added_names)
+                    has_launch_stage = True
+                    prev_clk_mod, prev_clk_ref = head_clk_mod, head_clk_ref
+                    prev_el = VirtualChainElement(
+                        gate_id=-1,
+                        hier_instance=added_names[-1],
+                        cell_name=pipe_spec[0],
+                        clock_domain=head_clk_name,
+                        clock_edge=pipe_opts.pipeline_type,
+                    )
+
+                # 4b. Walk hops in SI -> SO order, inserting lockups at domain/posedge->negedge crossings
+                for hop, hop_els in hop_groups:
+                    entry_el = hop_els[0]
+                    if has_launch_stage and prev_el is not None and _need_lockup_between(prev_el, entry_el, lockup_opts):
+                        prev_mod, prev_ref, counter, created_lk = _ensure_lockup_stage(
+                            design=design,
+                            launch_mod=prev_mod,
+                            src_ref=prev_ref,
+                            clk_mod=prev_clk_mod,
+                            clk_ref=prev_clk_ref,
+                            clk_fallback=prev_el.clock_domain,
+                            lockup_spec=lockup_spec,
+                            buf_cell=buf_cell,
+                            buf_in=buf_in,
+                            buf_out=buf_out,
+                            lockup_prefix=planner.signal_templates.lockup_prefix,
+                            cache=lockup_cache,
+                            idx=counter,
+                        )
+                        chain_lockups += 1
+                        if created_lk is not None:
+                            res.lockups_inserted += 1
+                            if lockup_opts.lockup_cell_type == "flop":
+                                res.lockup_flops_inserted += 1
+                            else:
+                                res.lockup_latches_inserted += 1
+                            res.inserted_lockup_instances.append(created_lk)
+
                     if hop.is_segment and hop.inst is None:
-                        # Top-level external segment: chain tail continues from seg.scan_out
                         prev_mod, prev_ref = hop.mod, hop.out_ref
+                        prev_el = hop_els[-1]
+                        prev_clk_mod, prev_clk_ref, _ = _endpoint_clock_ref(
+                            design, hop, prev_el, seg_map, cell_registry
+                        )
+                        has_launch_stage = True
                         continue
+
                     dst_mode_sources.setdefault((hop.key, hop.in_pin), []).append(
                         (mname, prev_mod, prev_ref, hop)
                     )
                     prev_mod, prev_ref = hop.mod, hop.out_ref
+                    prev_el = hop_els[-1]
+                    prev_clk_mod, prev_clk_ref, _ = _endpoint_clock_ref(
+                        design, hop, prev_el, seg_map, cell_registry
+                    )
+                    has_launch_stage = True
+
+                # 4c. Optional SO tail pipeline stage(s)
+                if pipe_opts.so_stages > 0 and prev_el is not None:
+                    so_dummy_el = VirtualChainElement(
+                        gate_id=-1,
+                        hier_instance=f"{ch.name}_so_pipe",
+                        cell_name=pipe_spec[0],
+                        clock_domain=prev_el.clock_domain,
+                        clock_edge=pipe_opts.pipeline_type,
+                    )
+                    if _need_lockup_between(prev_el, so_dummy_el, lockup_opts):
+                        prev_mod, prev_ref, counter, created_lk = _ensure_lockup_stage(
+                            design=design,
+                            launch_mod=prev_mod,
+                            src_ref=prev_ref,
+                            clk_mod=prev_clk_mod,
+                            clk_ref=prev_clk_ref,
+                            clk_fallback=prev_el.clock_domain,
+                            lockup_spec=lockup_spec,
+                            buf_cell=buf_cell,
+                            buf_in=buf_in,
+                            buf_out=buf_out,
+                            lockup_prefix=planner.signal_templates.lockup_prefix,
+                            cache=lockup_cache,
+                            idx=counter,
+                        )
+                        chain_lockups += 1
+                        if created_lk is not None:
+                            res.lockups_inserted += 1
+                            if lockup_opts.lockup_cell_type == "flop":
+                                res.lockup_flops_inserted += 1
+                            else:
+                                res.lockup_latches_inserted += 1
+                            res.inserted_lockup_instances.append(created_lk)
+
+                    prev_mod, prev_ref, counter, added_names = _insert_pipeline_stages(
+                        design=design,
+                        target_mod=top_mod,
+                        src_mod=prev_mod,
+                        src_ref=prev_ref,
+                        clk_mod=prev_clk_mod,
+                        clk_ref=prev_clk_ref,
+                        stage_count=pipe_opts.so_stages,
+                        pipe_spec=pipe_spec,
+                        buf_cell=buf_cell,
+                        buf_in=buf_in,
+                        buf_out=buf_out,
+                        prefix="ts_so_pipe",
+                        idx=counter,
+                    )
+                    res.pipeline_flops_inserted += len(added_names)
+                    res.so_pipeline_flops_inserted += len(added_names)
+                    res.inserted_pipeline_instances.extend(added_names)
+                    chain_so_pipes = len(added_names)
+
+                chain_metrics[ch.name] = (chain_lockups, chain_si_pipes, chain_so_pipes)
                 so_mode_tails.setdefault(ch.scan_out, []).append((mname, prev_mod, prev_ref, ch.scan_enable))
 
         # 5. Wire every scan endpoint's SI input (single-mode direct OR multi-mode GEN_MUX2)
@@ -1131,16 +1449,51 @@ class ScanInserter:
             mode_obj = scan_modes.setdefault(mname, ScanMode(name=mname, is_internal=mplan.is_internal))
             new_chains: list[ScanChain] = []
             for ch in mplan.chains:
+                if ch.is_preserved:
+                    sc = ScanChain(
+                        name=ch.name,
+                        scan_in=ch.scan_in,
+                        scan_out=ch.scan_out,
+                        scan_enable=ch.scan_enable,
+                        lockup_count=ch.predicted_lockups,
+                        mode_name=mname,
+                        family_name=ch.family_name,
+                        clock_domain=ch.clock_domains[0] if ch.clock_domains else None,
+                        element_gate_ids=[el.gate_id for el in ch.elements if el.gate_id >= 0],
+                    )
+                    new_chains.append(sc)
+                    res.preserved_chains += 1
+                    sc_attr[ch.name] = {
+                        "scan_in": ch.scan_in,
+                        "scan_out": ch.scan_out,
+                        "scan_enable": ch.scan_enable,
+                        "mode_name": mname,
+                        "clock_domain": sc.clock_domain,
+                        "length": len(ch.elements) + ch.predicted_lockups,
+                        "data_length": len(ch.elements),
+                        "lockup_count": ch.predicted_lockups,
+                        "si_pipeline_stages": 0,
+                        "so_pipeline_stages": 0,
+                        "preserved": True,
+                    }
+                    continue
+                lk_cnt, si_pc, so_pc = chain_metrics.get(ch.name, (0, 0, 0))
                 sc = ScanChain(
                     name=ch.name,
                     scan_in=ch.scan_in,
                     scan_out=ch.scan_out,
                     scan_enable=ch.scan_enable,
+                    lockup_count=lk_cnt,
                     mode_name=mname,
                     family_name=ch.family_name,
                     clock_domain=ch.clock_domains[0] if ch.clock_domains else None,
                 )
+                stitched_data_count = 0
                 for el in ch.elements:
+                    ep_key = f"seg:{el.segment_name}" if el.segment_name else f"cell:{el.hier_instance}"
+                    if ep_key not in endpoints:
+                        continue
+                    stitched_data_count += 1
                     if el.gate_id >= 0:
                         sc.element_gate_ids.append(el.gate_id)
                 new_chains.append(sc)
@@ -1152,7 +1505,11 @@ class ScanInserter:
                     "scan_enable": ch.scan_enable,
                     "mode_name": mname,
                     "clock_domain": sc.clock_domain,
-                    "length": ch.length,
+                    "length": stitched_data_count + lk_cnt + si_pc + so_pc,
+                    "data_length": stitched_data_count,
+                    "lockup_count": lk_cnt,
+                    "si_pipeline_stages": si_pc,
+                    "so_pipeline_stages": so_pc,
                 }
             mode_obj.chains = new_chains
 
@@ -1282,7 +1639,8 @@ def _convert_or_prepare_sdff(
     se_signal: str,
     cell_registry: CellLibraryRegistry | None,
     idx: int,
-) -> tuple[str, str, str, bool, int]:
+    internal_stitch: bool = True,
+) -> tuple[str, str, str, bool, bool, int]:
     orig_cdef = cell_registry.get_cell(inst.cell_or_module) if cell_registry else None
     was_replaced = False
     target_cdef = orig_cdef
@@ -1295,17 +1653,46 @@ def _convert_or_prepare_sdff(
             was_replaced = True
 
     si_pin, se_pin, q_pin = "SI", "SE", "Q"
+    non_inv_outs: list[str] = []
+    si_pins: list[str] = []
+    is_multibit = False
     if target_cdef is not None:
-        si_p = next((p.name for p in target_cdef.pins.values() if p.is_scan_in), None)
+        si_pins = [p.name for p in target_cdef.pins.values() if p.is_scan_in]
         se_p = next((p.name for p in target_cdef.pins.values() if p.is_scan_enable), None)
         so_p = next((p.name for p in target_cdef.pins.values() if p.is_scan_out), None)
-        out_p = next((p.name for p in target_cdef.pins.values() if p.direction == PinDirection.OUTPUT), "Q")
-        si_pin = si_p or ("SI" if "SI" in target_cdef.pins else si_pin)
+        non_inv_outs = [
+            p.name
+            for p in target_cdef.pins.values()
+            if p.direction == PinDirection.OUTPUT and "qn" not in p.name.lower() and not p.is_scan_out
+        ]
+        out_p = non_inv_outs[0] if non_inv_outs else next(
+            (p.name for p in target_cdef.pins.values() if p.direction == PinDirection.OUTPUT), "Q"
+        )
+        si_pin = si_pins[0] if si_pins else ("SI" if "SI" in target_cdef.pins else si_pin)
         se_pin = se_p or ("SE" if "SE" in target_cdef.pins else se_pin)
-        q_pin = so_p or out_p
+        q_pin = so_p or (non_inv_outs[-1] if non_inv_outs else out_p)
+        bw_attr = target_cdef.attributes.get("bit_width")
+        bw_int = int(bw_attr) if isinstance(bw_attr, (int, float)) else 1
+        is_multibit = (len(non_inv_outs) >= 2) or (len(si_pins) >= 2) or (bw_int > 1)
 
     local_se = _ensure_signal_in_module(design, mod, se_signal)
     inst.connections[se_pin] = (BitRef(net_name=local_se),)
+
+    if internal_stitch and len(si_pins) > 1 and len(non_inv_outs) >= len(si_pins):
+        for k in range(len(si_pins) - 1):
+            out_k = non_inv_outs[k]
+            next_si = si_pins[k + 1]
+            qk_refs = inst.connections.get(out_k)
+            if not qk_refs or qk_refs[0].is_constant or not qk_refs[0].net_name:
+                q_net = f"ts_mb_q_{idx}_n"
+                while q_net in mod.nets:
+                    idx += 1
+                    q_net = f"ts_mb_q_{idx}_n"
+                mod.nets[q_net] = Net(name=q_net)
+                qk_refs = (BitRef(net_name=q_net),)
+                inst.connections[out_k] = qk_refs
+                idx += 1
+            inst.connections[next_si] = qk_refs
 
     q_refs = inst.connections.get(q_pin)
     if not q_refs or q_refs[0].is_constant or not q_refs[0].net_name:
@@ -1317,7 +1704,7 @@ def _convert_or_prepare_sdff(
         inst.connections[q_pin] = (BitRef(net_name=q_net),)
         idx += 1
 
-    return si_pin, se_pin, q_pin, was_replaced, idx
+    return si_pin, se_pin, q_pin, was_replaced, is_multibit, idx
 
 
 def _resolve_segment_endpoint(
@@ -1336,8 +1723,21 @@ def _resolve_segment_endpoint(
         if sub_mod is not None:
             si_p = seg.scan_in.split("/")[-1]
             so_p = seg.scan_out.split("/")[-1]
-            in_p = next((pn for pn in sub_mod.ports if pn == si_p or pn.lower() == "si"), si_p)
-            out_p = next((pn for pn in sub_mod.ports if pn == so_p or pn.lower() == "so"), so_p)
+
+            def _match_seg_port(pin_tail: str, fallback_names: tuple[str, ...]) -> str:
+                if pin_tail in sub_mod.ports:
+                    return pin_tail
+                for pn in sub_mod.ports:
+                    refs = seg_inst.connections.get(pn, ())
+                    if any(r.net_name == pin_tail for r in refs if r.net_name):
+                        return pn
+                for pn in sub_mod.ports:
+                    if pn.lower() in fallback_names or any(pn.lower().startswith(fb) for fb in fallback_names):
+                        return pn
+                return pin_tail
+
+            in_p = _match_seg_port(si_p, ("si", "scan_in"))
+            out_p = _match_seg_port(so_p, ("so", "scan_out"))
             # Wire segment scan_out into _parent_mod if unconnected
             out_refs = seg_inst.connections.get(out_p)
             if not out_refs or out_refs[0].is_constant:
@@ -1602,6 +2002,572 @@ def _drive_top_scan_out(
     return False, idx + 1
 
 
+# =============================================================================
+# Phase 48: Lockup Cell Insertion, SI/SO Pipelining & Serial Shift Simulation
+# =============================================================================
+
+
+def _resolve_lockup_cell(
+    reg: CellLibraryRegistry | None,
+    lockup_cell_type: str,
+) -> tuple[str, str, str, str]:
+    """Return ``(cell_name, d_pin, clk_or_en_pin, q_pin)`` for latch or flop lockups."""
+    want_flop = lockup_cell_type.strip().lower() == "flop"
+    alias = "lockup_flop" if want_flop else "lockup_latch"
+    if reg is not None and reg.cell_count > 0:
+        try:
+            cdef = reg.get_dft_cell(alias)
+            ins = [p for p in cdef.pins.values() if p.direction == PinDirection.INPUT]
+            outs = [p for p in cdef.pins.values() if p.direction == PinDirection.OUTPUT]
+            clk_p = next(
+                (p.name for p in ins if p.is_clock or p.name.upper() in ("CK", "CLK", "CP", "EN", "G")),
+                ins[-1].name if len(ins) >= 2 else (ins[0].name if ins else "EN"),
+            )
+            d_p = next(
+                (p.name for p in ins if p.name != clk_p and not p.is_clock),
+                ins[0].name if ins else "D",
+            )
+            q_p = next((p.name for p in outs if p.name.upper() in ("Q", "SO")), outs[0].name if outs else "Q")
+            return cdef.name, d_p, clk_p, q_p
+        except Exception:
+            pass
+    return ("GEN_LOCKUP_F", "D", "CK", "Q") if want_flop else ("GEN_LOCKUP_L", "D", "EN", "Q")
+
+
+def _resolve_pipeline_flop_cell(
+    reg: CellLibraryRegistry | None,
+    pipeline_type: str,
+) -> tuple[str, str, str, str]:
+    """Return ``(cell_name, d_pin, clk_pin, q_pin)`` for an SI/SO pipeline register."""
+    want_fall = pipeline_type.strip().lower() == "negedge"
+    if reg is not None and reg.cell_count > 0:
+        candidates = reg.find_cells_by_role(CellRole.DFF)
+        for cdef in candidates:
+            ins = [p for p in cdef.pins.values() if p.direction == PinDirection.INPUT]
+            if any(p.is_async_set or p.is_async_reset for p in ins):
+                continue
+            clk_p = next((p for p in ins if p.is_clock or p.name.upper() in ("CK", "CLK", "CP", "CKN")), None)
+            if clk_p is None:
+                continue
+            edge_attr = str(
+                clk_p.attr_dict().get("clock_edge")
+                or (cdef.attributes.get("ff", {}) if isinstance(cdef.attributes.get("ff"), Mapping) else {}).get(
+                    "clock_edge", ""
+                )
+            ).lower()
+            is_fall = edge_attr in ("fall", "negedge") or cdef.name.upper().endswith("_N")
+            if is_fall == want_fall:
+                d_p = next((p.name for p in ins if p is not clk_p), "D")
+                outs = [p for p in cdef.pins.values() if p.direction == PinDirection.OUTPUT]
+                q_p = next((p.name for p in outs if p.name.upper() == "Q"), outs[0].name if outs else "Q")
+                return cdef.name, d_p, clk_p.name, q_p
+    return ("GEN_DFF_N", "D", "CKN", "Q") if want_fall else ("GEN_DFF", "D", "CK", "Q")
+
+
+def _unique_chain_hop_groups(
+    ch: VirtualChainSpec,
+    endpoints: Mapping[str, _Endpoint],
+) -> list[tuple[_Endpoint, list[VirtualChainElement]]]:
+    """Preserve ordered chain hops along with all planned elements per hop."""
+    groups: dict[str, tuple[_Endpoint, list[VirtualChainElement]]] = {}
+    order: list[str] = []
+    for el in ch.elements:
+        k = f"seg:{el.segment_name}" if el.segment_name else f"cell:{el.hier_instance}"
+        if k not in endpoints:
+            continue
+        if k not in groups:
+            groups[k] = (endpoints[k], [el])
+            order.append(k)
+        else:
+            groups[k][1].append(el)
+    return [groups[k] for k in order]
+
+
+def _endpoint_clock_ref(
+    design: DesignIR,
+    ep: _Endpoint,
+    el: VirtualChainElement,
+    seg_map: Mapping[str, ScanSegmentSpec],
+    cell_registry: CellLibraryRegistry | None,
+) -> tuple[ModuleDef, tuple[BitRef, ...] | None, str]:
+    """Resolve ``(clock_module, clock_bitref, clock_name)`` for a launch endpoint."""
+    top_mod = design.get_top_module()
+    if not ep.is_segment and ep.inst is not None:
+        cdef = cell_registry.get_cell(ep.inst.cell_or_module) if cell_registry else None
+        ck_pin = None
+        if cdef is not None:
+            ck_pin = next((p.name for p in cdef.pins.values() if p.is_clock), None)
+        if ck_pin is None:
+            ck_pin = next(
+                (pn for pn in ep.inst.connections if pn.upper() in ("CK", "CLK", "CP", "CKN")),
+                None,
+            )
+        if ck_pin and ep.inst.connections.get(ck_pin):
+            return ep.mod, ep.inst.connections[ck_pin], el.clock_domain
+
+    if ep.is_segment and ep.inst is not None:
+        seg = seg_map.get(ep.key.removeprefix("seg:"))
+        clk_tok = (seg.clock_domain if seg and seg.clock_domain else el.clock_domain) or ""
+        for pn, refs in ep.inst.connections.items():
+            if refs and (pn.upper() in ("CK", "CLK", "CP", "CKN") or (clk_tok and pn == clk_tok)):
+                return ep.mod, refs, clk_tok or pn
+
+    clk_name = el.clock_domain if el.clock_domain and el.clock_domain != "<default>" else ""
+    if clk_name and clk_name in top_mod.ports:
+        return top_mod, (BitRef(net_name=clk_name),), clk_name
+    clks = list(design.attributes.get("clocks", {}).keys())
+    if clks:
+        fallback = clk_name or clks[0]
+        return top_mod, (BitRef(net_name=fallback),), fallback
+    return top_mod, (BitRef(net_name=clk_name),) if clk_name else None, clk_name
+
+
+def _need_lockup_between(
+    src_el: VirtualChainElement,
+    dst_el: VirtualChainElement,
+    lockup_opts: LockupOptions,
+) -> bool:
+    """Return True if a lockup element is required between ``src_el`` and ``dst_el``."""
+    if not lockup_opts.insert_lockups:
+        return False
+    dom_cross = lockup_opts.clock_domain_lockup and bool(
+        src_el.clock_domain
+        and dst_el.clock_domain
+        and src_el.clock_domain != "<default>"
+        and dst_el.clock_domain != "<default>"
+        and src_el.clock_domain != dst_el.clock_domain
+    )
+    edge_cross = lockup_opts.edge_lockup and (
+        src_el.clock_edge == "posedge" and dst_el.clock_edge == "negedge"
+    )
+    return bool(dom_cross or edge_cross)
+
+
+def _alloc_unique_inst_and_net(
+    mod: ModuleDef,
+    prefix: str,
+    idx: int,
+) -> tuple[str, str, int]:
+    """Allocate collision-free ``(inst_name, output_net_name, next_idx)`` inside ``mod``."""
+    while True:
+        inst_name = f"{prefix}_{idx}"
+        net_name = f"{prefix}_{idx}_n"
+        if inst_name not in mod.instances and net_name not in mod.nets:
+            return inst_name, net_name, idx + 1
+        idx += 1
+
+
+def _resolve_local_clock_ref(
+    *,
+    design: DesignIR,
+    target_mod: ModuleDef,
+    clk_mod: ModuleDef,
+    clk_ref: tuple[BitRef, ...] | None,
+    clk_fallback: str,
+    buf_cell: str,
+    buf_in: str,
+    buf_out: str,
+    idx: int,
+) -> tuple[tuple[BitRef, ...], int]:
+    """Ensure a valid clock ``BitRef`` inside ``target_mod`` for lockup/pipeline clocking."""
+    if clk_ref is not None:
+        if clk_mod is target_mod:
+            return clk_ref, idx
+        return _bridge_signal_across_hierarchy(
+            design=design,
+            src_mod=clk_mod,
+            src_ref=clk_ref,
+            dst_mod=target_mod,
+            buf_cell=buf_cell,
+            buf_in=buf_in,
+            buf_out=buf_out,
+            idx=idx,
+        )
+    clks = list(design.attributes.get("clocks", {}).keys())
+    cname = clk_fallback if (clk_fallback and clk_fallback != "<default>") else (clks[0] if clks else "clk")
+    local_clk = _ensure_signal_in_module(design, target_mod, cname)
+    return (BitRef(net_name=local_clk),), idx
+
+
+def _ensure_lockup_stage(
+    *,
+    design: DesignIR,
+    launch_mod: ModuleDef,
+    src_ref: tuple[BitRef, ...],
+    clk_mod: ModuleDef,
+    clk_ref: tuple[BitRef, ...] | None,
+    clk_fallback: str,
+    lockup_spec: tuple[str, str, str, str],
+    buf_cell: str,
+    buf_in: str,
+    buf_out: str,
+    lockup_prefix: str,
+    cache: dict[tuple[Any, ...], tuple[ModuleDef, tuple[BitRef, ...]]],
+    idx: int,
+) -> tuple[ModuleDef, tuple[BitRef, ...], int, str | None]:
+    """Instantiate (or reuse from cache) a lockup latch/flop clocked on launch clock."""
+    lk_cell, d_pin, ck_pin, q_pin = lockup_spec
+    src_key = (src_ref[0].net_name, src_ref[0].bit, src_ref[0].const_val) if src_ref else None
+    clk_key = (
+        (clk_ref[0].net_name, clk_ref[0].bit, clk_ref[0].const_val)
+        if clk_ref
+        else (clk_fallback, None, None)
+    )
+    cache_key = (launch_mod.name, src_key, clk_mod.name, clk_key, lk_cell)
+    if cache_key in cache:
+        cached_mod, cached_ref = cache[cache_key]
+        return cached_mod, cached_ref, idx, None
+
+    local_clk, idx = _resolve_local_clock_ref(
+        design=design,
+        target_mod=launch_mod,
+        clk_mod=clk_mod,
+        clk_ref=clk_ref,
+        clk_fallback=clk_fallback,
+        buf_cell=buf_cell,
+        buf_in=buf_in,
+        buf_out=buf_out,
+        idx=idx,
+    )
+    # Include LOCKUP in prefix fallback only if custom prefix omitted? Keep prefix honored directly
+    lk_inst, lk_net, idx = _alloc_unique_inst_and_net(launch_mod, lockup_prefix or "ts_lockup", idx)
+    launch_mod.nets[lk_net] = Net(name=lk_net)
+    q_ref = (BitRef(net_name=lk_net),)
+    launch_mod.instances[lk_inst] = Instance(
+        name=lk_inst,
+        cell_or_module=lk_cell,
+        connections={
+            d_pin: src_ref,
+            ck_pin: local_clk,
+            q_pin: q_ref,
+        },
+    )
+    cache[cache_key] = (launch_mod, q_ref)
+    hier_name = lk_inst if launch_mod is design.get_top_module() else f"{launch_mod.name}/{lk_inst}"
+    return launch_mod, q_ref, idx, hier_name
+
+
+def _insert_pipeline_stages(
+    *,
+    design: DesignIR,
+    target_mod: ModuleDef,
+    src_mod: ModuleDef,
+    src_ref: tuple[BitRef, ...],
+    clk_mod: ModuleDef,
+    clk_ref: tuple[BitRef, ...] | None,
+    stage_count: int,
+    pipe_spec: tuple[str, str, str, str],
+    buf_cell: str,
+    buf_in: str,
+    buf_out: str,
+    prefix: str,
+    idx: int,
+) -> tuple[ModuleDef, tuple[BitRef, ...], int, list[str]]:
+    """Insert ``stage_count`` sequential pipeline flops inside ``target_mod``."""
+    cur_ref, idx = _bridge_signal_across_hierarchy(
+        design=design,
+        src_mod=src_mod,
+        src_ref=src_ref,
+        dst_mod=target_mod,
+        buf_cell=buf_cell,
+        buf_in=buf_in,
+        buf_out=buf_out,
+        idx=idx,
+    )
+    local_clk, idx = _resolve_local_clock_ref(
+        design=design,
+        target_mod=target_mod,
+        clk_mod=clk_mod,
+        clk_ref=clk_ref,
+        clk_fallback="",
+        buf_cell=buf_cell,
+        buf_in=buf_in,
+        buf_out=buf_out,
+        idx=idx,
+    )
+    pipe_cell, d_pin, ck_pin, q_pin = pipe_spec
+    created: list[str] = []
+    for _ in range(stage_count):
+        p_inst, p_net, idx = _alloc_unique_inst_and_net(target_mod, prefix, idx)
+        target_mod.nets[p_net] = Net(name=p_net)
+        q_ref = (BitRef(net_name=p_net),)
+        target_mod.instances[p_inst] = Instance(
+            name=p_inst,
+            cell_or_module=pipe_cell,
+            connections={
+                d_pin: cur_ref,
+                ck_pin: local_clk,
+                q_pin: q_ref,
+            },
+        )
+        cur_ref = q_ref
+        created.append(p_inst)
+    return target_mod, cur_ref, idx, created
+
+
+@dataclass(frozen=True, slots=True)
+class HoldRaceViolation:
+    """Timing/hold-race hazard detected during multi-phase serial shift simulation."""
+
+    rule_id: str  # "HOLD_CLOCK_DOMAIN_RACE" | "HOLD_EDGE_SHOOT_THROUGH"
+    cycle: int
+    src_instance: str
+    dst_instance: str
+    src_clock: str | None
+    dst_clock: str | None
+    message: str
+
+
+@dataclass(slots=True)
+class SerialShiftResult:
+    """Outcome of multi-phase cycle-accurate serial shift verification (M060)."""
+
+    chain_name: str
+    input_vector: str
+    shifted_out: str
+    observed_cycles: list[str]
+    latency_cycles: int
+    lockup_count: int
+    hold_races: list[HoldRaceViolation] = field(default_factory=list)
+    passed: bool = False
+
+
+def _trace_chain_driver_seq(
+    fm: FlatModel,
+    start_gid: int | None,
+    vals: Mapping[int, str],
+) -> tuple[int | None, bool]:
+    """Walk backward through sensitized combinational gates to the upstream seq cell.
+
+    Returns ``(driver_seq_gid, crossed_lockup)`` when tracing from a seq D/SI pin.
+    """
+    if start_gid is None or start_gid < 0 or start_gid >= len(fm.gates):
+        return None, False
+    cur: int | None = start_gid
+    seen: set[int] = set()
+    while cur is not None and 0 <= cur < len(fm.gates) and cur not in seen:
+        seen.add(cur)
+        g = fm.gates[cur]
+        if g.gate_type in (GateType.DFF, GateType.DLAT):
+            return cur, False
+        if g.gate_type in (GateType.PI, GateType.TIE0, GateType.TIE1, GateType.TIEX):
+            return None, False
+        if g.gate_type == GateType.MUX and len(g.fanins) >= 3:
+            sv = vals.get(g.fanins[0], "X")
+            cur = g.fanins[2] if sv == "1" else (g.fanins[1] if sv == "0" else None)
+            continue
+        if g.gate_type in (GateType.AND, GateType.NAND, GateType.OR, GateType.NOR) and g.fanins:
+            non_ctrl = "1" if g.gate_type in (GateType.AND, GateType.NAND) else "0"
+            cur = next((fi for fi in g.fanins if vals.get(fi) != non_ctrl), g.fanins[0])
+            continue
+        if g.fanins:
+            cur = g.fanins[0]
+            continue
+        return None, False
+    return None, False
+
+
+def simulate_serial_shift(
+    design: DesignIR,
+    flat_model: FlatModel,
+    *,
+    cell_registry: CellLibraryRegistry | None = None,
+    scan_modes: Mapping[str, ScanMode] | None = None,
+    chain_name: str | None = None,
+    vector: str = "10110010",
+    tied_signals: Mapping[str, str] | None = None,
+    check_hold_races: bool = True,
+) -> SerialShiftResult:
+    """Simulate serial shifting on ``flat_model`` with half-cycle latch/flop timing & hold checks."""
+    tracer = ScanChainTracer()
+    ctx = DrcContext(
+        design=design,
+        flat_model=flat_model,
+        cell_registry=cell_registry,
+        scan_modes=dict(scan_modes or {}),
+        tied_signals=dict(tied_signals or {}),
+    )
+    tr_res = tracer.trace(ctx)
+    if not tr_res.chain_reports:
+        raise TessentCommandError("No traced scan chains available for shift simulation.", code="SIM-001")
+
+    cname = chain_name or next(iter(sorted(tr_res.chain_reports.keys())))
+    rep = tr_res.chain_reports.get(cname)
+    if rep is None or not rep.trace_complete:
+        raise TessentCommandError(
+            f"Chain '{cname}' trace incomplete; cannot run serial shift simulation.",
+            code="SIM-002",
+        )
+
+    si_gid = _resolve_gate_id(flat_model, rep.scan_in)
+    so_gid = _resolve_gate_id(flat_model, rep.scan_out)
+    assert si_gid is not None and so_gid is not None
+
+    # Pre-resolve sequential metadata (clock domain, role/edge, upstream seq driver under shift constraints)
+    shift_seed = dict(tr_res.shift_values)
+    seq_meta: dict[int, tuple[int | None, str | None, bool, bool, int | None]] = {}
+    all_seq = list(flat_model.dff_ids) + list(flat_model.dlat_ids)
+    for sgid in all_seq:
+        g = flat_model.gates[sgid]
+        cdef = cell_registry.get_cell(g.cell_name) if (cell_registry and g.cell_name) else None
+        d_gid, clk_gid, se_gid, si_pin_gid, _, _ = tracer._extract_seq_fanins(flat_model, g, cdef)
+        din = si_pin_gid if (se_gid is not None and si_pin_gid is not None and shift_seed.get(se_gid) == "1") else d_gid
+        clk_dom = tracer._resolve_clock_domain(flat_model, clk_gid) if clk_gid is not None else None
+        is_lk = tracer._is_lockup_gate(ctx, g)
+        is_latch = g.gate_type == GateType.DLAT
+        drv_gid, _ = _trace_chain_driver_seq(flat_model, din, shift_seed)
+        seq_meta[sgid] = (din, clk_dom, is_lk, is_latch, drv_gid)
+
+    # Latency equals non-lockup sequential stages along the traced path
+    non_lk_stages = [g for g in rep.traced_gate_ids if not tracer._is_lockup_gate(ctx, flat_model.gates[g])]
+    latency = max(1, len(non_lk_stages))
+    order = list(flat_model.topo_order) if flat_model.topo_order else list(range(len(flat_model.gates)))
+
+    # Initialize sequential outputs to deterministic "0" before shifting; clear symbolic "S"
+    state: dict[int, str] = {
+        gid: ("0" if val == "S" else val) for gid, val in shift_seed.items()
+    }
+    for sgid in all_seq:
+        state[sgid] = "0"
+
+    def _prop_comb() -> None:
+        for _ in range(2):
+            for gid in order:
+                gt = flat_model.gates[gid]
+                if gt.gate_type in (GateType.PI, GateType.DFF, GateType.DLAT, GateType.RAM):
+                    continue
+                ins = [state.get(fi, "X") for fi in gt.fanins]
+                state[gid] = _eval_4val_comb(gt, ins)
+
+    def _sample_pin(pin_gid: int | None) -> str:
+        if pin_gid is None or pin_gid < 0 or pin_gid >= len(flat_model.gates):
+            return "X"
+        return state.get(pin_gid, "X")
+
+    hold_races: list[HoldRaceViolation] = []
+    observed: list[str] = []
+    total_cycles = len(vector) + latency - 1
+
+    for cyc in range(total_cycles):
+        in_bit = vector[cyc] if cyc < len(vector) else "0"
+        state[si_gid] = in_bit
+        _prop_comb()
+
+        # 1. Rising edge phase: sample inputs of all posedge DFFs concurrently
+        rise_next: dict[int, str] = {}
+        updated_posedge: set[int] = set()
+        for sgid in flat_model.dff_ids:
+            g = flat_model.gates[sgid]
+            din, clk_dom, is_lk, _, drv_gid = seq_meta[sgid]
+            if g.clock_polarity < 0:
+                continue
+            val = _sample_pin(din)
+            if check_hold_races and drv_gid is not None and drv_gid in seq_meta:
+                _, drv_clk, drv_lk, _, _ = seq_meta[drv_gid]
+                drv_gate = flat_model.gates[drv_gid]
+                # Cross-clock posedge->posedge directly without lockup causes hold skew race
+                if (
+                    not drv_lk
+                    and drv_gate.clock_polarity >= 0
+                    and drv_clk
+                    and clk_dom
+                    and drv_clk != clk_dom
+                ):
+                    hold_races.append(
+                        HoldRaceViolation(
+                            rule_id="HOLD_CLOCK_DOMAIN_RACE",
+                            cycle=cyc,
+                            src_instance=drv_gate.hier_instance or drv_gate.name,
+                            dst_instance=g.hier_instance or g.name,
+                            src_clock=drv_clk,
+                            dst_clock=clk_dom,
+                            message=(
+                                f"Cycle {cyc}: direct posedge launch '{drv_gate.hier_instance}' ({drv_clk}) "
+                                f"-> '{g.hier_instance}' ({clk_dom}) without lockup suffers hold skew race."
+                            ),
+                        )
+                    )
+                    val = "X"
+            rise_next[sgid] = val
+            updated_posedge.add(sgid)
+
+        for sgid, nval in rise_next.items():
+            state[sgid] = nval
+        _prop_comb()
+
+        # 2. Falling edge phase: sample negedge DFFs BEFORE opening !EN transparent lockup latches
+        fall_next: dict[int, str] = {}
+        for sgid in flat_model.dff_ids:
+            g = flat_model.gates[sgid]
+            if g.clock_polarity >= 0:
+                continue
+            din, clk_dom, is_lk, _, drv_gid = seq_meta[sgid]
+            val = _sample_pin(din)
+            if check_hold_races and not is_lk and drv_gid is not None and drv_gid in seq_meta:
+                drv_gate = flat_model.gates[drv_gid]
+                _, drv_clk, drv_lk, _, _ = seq_meta[drv_gid]
+                if not drv_lk and drv_gid in updated_posedge:
+                    hold_races.append(
+                        HoldRaceViolation(
+                            rule_id="HOLD_EDGE_SHOOT_THROUGH",
+                            cycle=cyc,
+                            src_instance=drv_gate.hier_instance or drv_gate.name,
+                            dst_instance=g.hier_instance or g.name,
+                            src_clock=drv_clk,
+                            dst_clock=clk_dom,
+                            message=(
+                                f"Cycle {cyc}: posedge->negedge path '{drv_gate.hier_instance}' "
+                                f"-> '{g.hier_instance}' shoots through in the same cycle without lockup."
+                            ),
+                        )
+                    )
+                elif not drv_lk and drv_gate.clock_polarity < 0 and drv_clk and clk_dom and drv_clk != clk_dom:
+                    hold_races.append(
+                        HoldRaceViolation(
+                            rule_id="HOLD_CLOCK_DOMAIN_RACE",
+                            cycle=cyc,
+                            src_instance=drv_gate.hier_instance or drv_gate.name,
+                            dst_instance=g.hier_instance or g.name,
+                            src_clock=drv_clk,
+                            dst_clock=clk_dom,
+                            message=(
+                                f"Cycle {cyc}: direct negedge launch '{drv_gate.hier_instance}' ({drv_clk}) "
+                                f"-> '{g.hier_instance}' ({clk_dom}) without lockup suffers hold skew race."
+                            ),
+                        )
+                    )
+                    val = "X"
+            fall_next[sgid] = val
+
+        for sgid, nval in fall_next.items():
+            state[sgid] = nval
+        _prop_comb()
+
+        # 3. Low phase (!EN): active-low lockup latches become transparent after negedge
+        latch_next: dict[int, str] = {}
+        for sgid in flat_model.dlat_ids:
+            din, _, is_lk, _, _ = seq_meta[sgid]
+            if is_lk:
+                latch_next[sgid] = _sample_pin(din)
+        for sgid, nval in latch_next.items():
+            state[sgid] = nval
+        _prop_comb()
+
+        observed.append(state.get(so_gid, "X"))
+
+    shifted_out = "".join(observed[latency - 1 : latency - 1 + len(vector)])
+    return SerialShiftResult(
+        chain_name=cname,
+        input_vector=vector,
+        shifted_out=shifted_out,
+        observed_cycles=observed,
+        latency_cycles=latency,
+        lockup_count=rep.lockup_count,
+        hold_races=hold_races,
+        passed=(shifted_out == vector and len(hold_races) == 0),
+    )
+
+
 def insert_scan_chains(
     design: DesignIR,
     flat_model: FlatModel,
@@ -1623,4 +2589,384 @@ def insert_scan_chains(
         segments=segments,
         si_connections=si_connections,
         so_connections=so_connections,
+    )
+
+
+# =============================================================================
+# Phase 49: ATPG Setup, .tcd, .testproc & Scan Setup Emission (write_atpg_setup)
+# =============================================================================
+
+
+@dataclass(slots=True)
+class AtpgSetupBundle:
+    """Collateral artifacts emitted by ``write_atpg_setup`` (Phase 49 / M061)."""
+
+    base_path: str
+    design_name: str
+    modes: tuple[str, ...]
+    default_mode: str
+    dofile_path: Path
+    testproc_path: Path
+    tcd_path: Path
+    verify_dofile_path: Path
+    scandef_path: Path | None = None
+    verilog_path: Path | None = None
+    mode_testprocs: dict[str, Path] = field(default_factory=dict)
+
+    def generated_files(self) -> tuple[Path, ...]:
+        out: list[Path] = [
+            self.dofile_path,
+            self.testproc_path,
+            self.tcd_path,
+            self.verify_dofile_path,
+        ]
+        for mtp in self.mode_testprocs.values():
+            if mtp not in out:
+                out.append(mtp)
+        if self.scandef_path is not None:
+            out.append(self.scandef_path)
+        if self.verilog_path is not None:
+            out.append(self.verilog_path)
+        return tuple(out)
+
+    def format_summary(self) -> str:
+        return (
+            f"write_atpg_setup: core={self.design_name} default_mode={self.default_mode} "
+            f"modes={','.join(self.modes)} files={len(self.generated_files())} "
+            f"({self.dofile_path.name}, {self.testproc_path.name}, {self.tcd_path.name})"
+        )
+
+
+def _check_overwrite_targets(paths: Sequence[Path], *, replace: bool) -> None:
+    if replace:
+        return
+    for p in paths:
+        if p.exists():
+            raise TessentCommandError(
+                f"Output file already exists: '{p}'. Pass -replace to overwrite.",
+                code="CMD-017",
+            )
+
+
+def _render_tessent_scan_setup_dofile(
+    *,
+    design_name: str,
+    default_mode: str,
+    tcd_path: Path,
+    mode_testprocs: Mapping[str, Path],
+    scan_modes: Mapping[str, ScanMode],
+    verilog_path: Path | None = None,
+    dft_signals: Mapping[str, Any] | None = None,
+) -> str:
+    tcd_posix = tcd_path.as_posix()
+    lines: list[str] = [
+        f"// ATPG Setup Dofile for '{design_name}' (Generated by Agent MAMA Phase 49)",
+        "",
+        f"proc tessent_scan_setup {{{{mode {default_mode}}}}} {{",
+        '    if {[get_context] ne "patterns -scan"} {',
+        "        set_context patterns -scan -force",
+        "    } else {",
+        "        set_system_mode setup -force",
+        "    }",
+        "    delete_scan_mode",
+        "    delete_core_descriptions",
+        f'    read_core_descriptions "{tcd_posix}"',
+        "    delete_tied_signals",
+    ]
+    ordered_modes = list(mode_testprocs.keys())
+    if len(ordered_modes) == 1:
+        m = ordered_modes[0]
+        tp_posix = mode_testprocs[m].as_posix()
+        lines.append(f'    read_procfile "{tp_posix}"')
+        sm = scan_modes.get(m)
+        if sm:
+            for pin, pol in sorted(sm.mode_enable.items()):
+                lines.append(f"    add_tied_signals {pol} {pin}")
+    else:
+        for idx, m in enumerate(ordered_modes):
+            header = f'    if {{$mode eq "{m}"}} {{' if idx == 0 else f'    }} elseif {{$mode eq "{m}"}} {{'
+            tp_posix = mode_testprocs[m].as_posix()
+            lines.append(header)
+            lines.append(f'        read_procfile "{tp_posix}"')
+            sm = scan_modes.get(m)
+            if sm:
+                for pin, pol in sorted(sm.mode_enable.items()):
+                    lines.append(f"        add_tied_signals {pol} {pin}")
+        lines.append("    }")
+    lines.extend(
+        [
+            f"    import_scan_mode $mode -core {design_name}",
+        ]
+    )
+    if isinstance(dft_signals, Mapping):
+        for _sig_name, meta in sorted(dft_signals.items()):
+            if isinstance(meta, Mapping) and meta.get("signal_type") == "test_mode":
+                pname = str(meta.get("port_name") or _sig_name)
+                pol = str(meta.get("active_polarity") or "1")
+                lines.append(f"    add_tied_signals {pol} {pname}")
+    lines.extend(
+        [
+            "}",
+            "",
+        ]
+    )
+    if verilog_path is not None:
+        lines.append(f"// Netlist reference: {verilog_path.as_posix()}")
+    lines.append(f"tessent_scan_setup {default_mode}")
+    return "\n".join(lines) + "\n"
+
+
+def _render_multimode_verify_dofile(
+    *,
+    design_name: str,
+    dofile_path: Path,
+    modes: Sequence[str],
+) -> str:
+    dofile_posix = dofile_path.as_posix()
+    mode_list = " ".join(modes)
+    lines: list[str] = [
+        f"// Multi-Mode Verification Dofile for '{design_name}' (Generated by Agent MAMA Phase 49)",
+        f'dofile "{dofile_posix}"',
+        f"foreach m {{{mode_list}}} {{",
+        "    tessent_scan_setup $m",
+        "    set_system_mode analysis -ignore_errors",
+        "    verify_scan_chains",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def generate_atpg_setup(
+    design: DesignIR,
+    *,
+    base_path: str | Path,
+    scan_modes: Mapping[str, ScanMode],
+    flat_model: FlatModel | None = None,
+    cell_registry: CellLibraryRegistry | None = None,
+    mode_name: str | None = None,
+    design_id: str = "gate",
+    replace: bool = False,
+    emit_scandef: bool = False,
+    emit_verilog: bool = False,
+) -> AtpgSetupBundle:
+    """Emit ``<base>.dofile``, ``<base>.testproc``, ``<base>.tcd``, and verification scripts."""
+    base_str = str(base_path)
+    base_p = Path(base_str)
+    parent_dir = base_p.parent
+    stem = base_p.name
+
+    all_modes = tuple(scan_modes.keys()) if scan_modes else ("internal",)
+    if mode_name is not None:
+        if mode_name not in all_modes:
+            raise TessentCommandError(
+                f"Unknown scan mode '{mode_name}' for write_atpg_setup; available: {list(all_modes)}.",
+                code="CMD-005",
+            )
+        target_modes: tuple[str, ...] = (mode_name,)
+        default_mode = mode_name
+    else:
+        target_modes = all_modes
+        default_mode = target_modes[0]
+
+    dofile_path = parent_dir / f"{stem}.dofile"
+    testproc_path = parent_dir / f"{stem}.testproc"
+    tcd_path = parent_dir / f"{stem}.tcd"
+    verify_path = parent_dir / f"{stem}_verify.dofile"
+    scandef_path = (parent_dir / f"{stem}.scandef") if emit_scandef else None
+    verilog_path = (parent_dir / f"{stem}.vg") if emit_verilog else None
+
+    mode_testprocs: dict[str, Path] = {}
+    if len(target_modes) == 1:
+        mode_testprocs[target_modes[0]] = testproc_path
+    else:
+        for m in target_modes:
+            mode_testprocs[m] = (
+                testproc_path if m == default_mode else (parent_dir / f"{stem}_{m}.testproc")
+            )
+
+    planned_paths: list[Path] = [dofile_path, testproc_path, tcd_path, verify_path]
+    for p in mode_testprocs.values():
+        if p not in planned_paths:
+            planned_paths.append(p)
+    if scandef_path is not None:
+        planned_paths.append(scandef_path)
+    if verilog_path is not None:
+        planned_paths.append(verilog_path)
+    _check_overwrite_targets(planned_paths, replace=replace)
+
+    parent_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Extract and write canonical Ch. 11 .tcd
+    tcd_mgr = TcdManager()
+    selected_modes = {m: scan_modes[m] for m in target_modes if m in scan_modes}
+    core = tcd_mgr.extract_from_design(
+        design,
+        scan_modes=selected_modes or scan_modes,
+        design_id=design_id,
+    )
+    tcd_mgr.write_core_description(tcd_path, replace=True)
+
+    # 2. Write primary & per-mode .testproc files
+    for m, tp_dest in mode_testprocs.items():
+        m_modes = {m: scan_modes[m]} if m in scan_modes else selected_modes
+        pdoc = generate_procfile_from_design(design, scan_modes=m_modes, core=core)
+        tp_dest.write_text(format_procfile(pdoc), encoding="utf-8")
+
+    # 3. Optional .scandef and .vg collateral
+    if scandef_path is not None:
+        ScanDefManager().write_scan_order(
+            scandef_path,
+            design=design,
+            scan_modes=selected_modes or scan_modes,
+            flat_model=flat_model,
+            order_mode="ordered",
+            replace=True,
+        )
+    if verilog_path is not None:
+        v_txt = decompile_design(
+            design,
+            options=WriteDesignOptions(banner=f"ATPG handoff netlist for {design.top_module}"),
+            cell_registry=cell_registry,
+        )
+        verilog_path.write_text(v_txt, encoding="utf-8")
+
+    # 4. Write <base>.dofile & <base>_verify.dofile
+    dofile_txt = _render_tessent_scan_setup_dofile(
+        design_name=design.top_module,
+        default_mode=default_mode,
+        tcd_path=tcd_path,
+        mode_testprocs=mode_testprocs,
+        scan_modes=scan_modes,
+        verilog_path=verilog_path,
+        dft_signals=design.attributes.get("dft_signals"),
+    )
+    dofile_path.write_text(dofile_txt, encoding="utf-8")
+
+    verify_txt = _render_multimode_verify_dofile(
+        design_name=design.top_module,
+        dofile_path=dofile_path,
+        modes=target_modes,
+    )
+    verify_path.write_text(verify_txt, encoding="utf-8")
+
+    return AtpgSetupBundle(
+        base_path=base_str,
+        design_name=design.top_module,
+        modes=target_modes,
+        default_mode=default_mode,
+        dofile_path=dofile_path,
+        testproc_path=testproc_path,
+        tcd_path=tcd_path,
+        verify_dofile_path=verify_path,
+        scandef_path=scandef_path,
+        verilog_path=verilog_path,
+        mode_testprocs=mode_testprocs,
+    )
+
+
+def render_scan_setup_script(
+    design: DesignIR,
+    *,
+    planner: ScanChainPlanner,
+    scan_modes: Mapping[str, ScanMode],
+    segments: Mapping[str, ScanSegmentSpec] = (),
+    mode_name: str | None = None,
+) -> str:
+    """Render standalone replayable scan setup Tcl script (``write_scan_setup``)."""
+    lines: list[str] = [
+        f"// Scan Setup Script for '{design.top_module}' (Generated by Agent MAMA Phase 49)",
+        "set_context dft -scan",
+    ]
+    clks = design.attributes.get("clocks")
+    if isinstance(clks, Mapping):
+        for cname, meta in sorted(clks.items()):
+            md = meta if isinstance(meta, Mapping) else {}
+            off = str(md.get("off_state", "0"))
+            per = md.get("period", 100.0)
+            lines.append(f"add_clocks {off} {cname} -period {per} -shift -capture")
+
+    rsts = design.attributes.get("async_reset_signals")
+    if isinstance(rsts, Mapping):
+        for rname, rmeta in sorted(rsts.items()):
+            off = str(rmeta.get("off_state", "0")) if isinstance(rmeta, Mapping) else "0"
+            lines.append(f"add_async_reset_signals {off} {rname}")
+
+    se = planner.scan_enable
+    lines.append(f"set_scan_enable {se.signal_name} -polarity {se.active_polarity}")
+    sig = planner.signal_templates
+    lines.append(
+        f"set_scan_signals -scan_in {sig.scan_in_prefix} -scan_out {sig.scan_out_prefix} "
+        f"-lockup {sig.lockup_prefix} -clock {sig.clock_prefix}"
+    )
+    lk = planner.lockup_options
+    lines.append(
+        f"set_lockup_options -insert {'on' if lk.insert_lockups else 'off'} "
+        f"-cell_type {lk.lockup_cell_type} -clock_domain {'on' if lk.clock_domain_lockup else 'off'} "
+        f"-edge {'on' if lk.edge_lockup else 'off'}"
+    )
+    sp = planner.si_pipelining
+    lines.append(
+        f"set_si_pipelining -si_stages {sp.si_stages} -so_stages {sp.so_stages} "
+        f"-pipeline_type {sp.pipeline_type}"
+    )
+    opt = planner.options
+    opt_parts = [f"-clock_edge_policy {opt.clock_edge_policy}"]
+    if opt.chain_count is not None:
+        opt_parts.append(f"-chain_count {opt.chain_count}")
+    if opt.chain_length is not None:
+        opt_parts.append(f"-chain_length {opt.chain_length}")
+    lines.append("set_scan_insertion_options " + " ".join(opt_parts))
+
+    if isinstance(segments, Mapping):
+        for sname, sspec in sorted(segments.items()):
+            se_p = f" -scan_enable {sspec.scan_enable}" if sspec.scan_enable else ""
+            clk_p = f" -clock {sspec.clock_domain}" if sspec.clock_domain else ""
+            len_p = f" -length {sspec.expected_length}" if sspec.expected_length else ""
+            lines.append(
+                f"add_scan_segments {{{sname}}} -scan_in {{{sspec.scan_in}}} -scan_out {{{sspec.scan_out}}}{se_p}{clk_p}{len_p}"
+            )
+
+    for mname, sm in sorted(scan_modes.items()):
+        if mode_name and mname != mode_name:
+            continue
+        kind_flag = "-internal" if sm.is_internal else "-external"
+        en_flags = ""
+        if sm.mode_enable:
+            ep, ev = next(iter(sm.mode_enable.items()))
+            en_flags = f" -enable_pin {ep} -enable_polarity {ev}"
+        fams = " ".join(sm.chain_families)
+        lines.append(f"add_scan_mode {mname} {kind_flag}{en_flags} -chain_families {{{fams}}}")
+        for ch in sm.chains:
+            se_opt = f" -scan_enable {ch.scan_enable}" if ch.scan_enable else ""
+            lines.append(
+                f"add_scan_chains {{{ch.name}}} -scan_in {{{ch.scan_in}}} -scan_out {{{ch.scan_out}}}{se_opt}"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+def format_traced_scan_volume_report(
+    *,
+    design_name: str,
+    total_scannable: int,
+    total_non_scannable: int,
+    chain_reports: Mapping[str, Any],
+    pattern_count: int = 100,
+) -> str:
+    """Format Tessent-style scan volume metrics from traced scan chains (post-insertion / ATPG)."""
+    total_chains = len(chain_reports)
+    if not total_chains:
+        return "// Scan Volume: 0 planned/traced scan cells."
+    lengths = [len(rep.traced_gate_ids) for rep in chain_reports.values()]
+    max_len = max(lengths, default=0)
+    min_len = min(lengths, default=0)
+    total_cells = sum(lengths)
+    total_lockups = sum(int(getattr(rep, "lockup_count", 0)) for rep in chain_reports.values())
+    total_shift_cycles = max_len * max(1, pattern_count)
+    return (
+        f"// Scan Volume Report (traced, design={design_name}):\n"
+        f"  chains={total_chains} total_scan_cells={total_cells} non_scan={total_non_scannable}\n"
+        f"  max_chain_length={max_len} min_chain_length={min_len} "
+        f"predicted_lockups={total_lockups}\n"
+        f"  est_shift_cycles_per_pattern={max_len} est_total_cycles({pattern_count}_pats)={total_shift_cycles}"
     )

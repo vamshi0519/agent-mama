@@ -110,7 +110,10 @@ def _seq_functional_signature(cell: CellDef) -> tuple[Any, ...]:
         if rp in ("active_low", "low", "0"):
             reset_low = True
 
-    out_pins = [p for p in cell.pins.values() if p.direction == PinDirection.OUTPUT]
+    all_out_pins = [p for p in cell.pins.values() if p.direction == PinDirection.OUTPUT]
+    non_so_outs = [p for p in all_out_pins if not p.is_scan_out]
+    data_non_so = [p for p in non_so_outs if not (p.function and _is_neg_expr(p.function))]
+    out_pins = non_so_outs if data_non_so else all_out_pins
     non_inv = sum(1 for p in out_pins if p.function and not _is_neg_expr(p.function))
     inv = sum(1 for p in out_pins if p.function and _is_neg_expr(p.function))
     out_sig = (non_inv, inv) if (non_inv or inv) else (len(out_pins), 0)

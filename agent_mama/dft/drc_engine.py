@@ -24,7 +24,7 @@ from agent_mama.core.models import (
 from agent_mama.core.procfile_engine import ProcFileDocument
 from agent_mama.dft.learning import LearningResult
 from agent_mama.errors import DrcViolationError, SourceSpan
-from agent_mama.knowledge import DrcKnowledgeBase, get_default_drc_kb
+from agent_mama.knowledge import DrcKnowledgeBase, DrcRuleSpec, get_default_drc_kb
 
 
 @dataclass(slots=True)
@@ -125,13 +125,55 @@ class DrcEngine:
         self.drc_kb = drc_kb or get_default_drc_kb()
         self.options = options or DrcAnalysisOptions()
         self._evaluators: list[tuple[str, DrcEvaluatorFn]] = []
+        self._plugin_evaluators: set[int] = set()
+        self._plugin_rules: dict[str, DrcRuleSpec] = {}
 
     def register_evaluator(self, family: str, evaluator: DrcEvaluatorFn) -> None:
-        """Register a DRC rule-family evaluation function (e.g. ``'G'``, ``'P'``, ``'T'``, ``'C'``)."""
+        """Register or replace a DRC rule-family evaluation function (e.g. ``'G'``, ``'P'``, ``'R'``)."""
+        for f, fn in self._evaluators:
+            if f == family:
+                self._plugin_evaluators.discard(id(fn))
+        self._evaluators = [(f, fn) for f, fn in self._evaluators if f != family]
         self._evaluators.append((family, evaluator))
 
+    def register_plugin_evaluator(self, family: str, evaluator: DrcEvaluatorFn) -> None:
+        """Register a modular plugin DRC evaluator alongside peer plugins in ``family``.
+
+        Replaces any legacy non-plugin evaluator in ``family`` and deduplicates
+        same-named re-registrations, allowing multiple Stage K plugins (e.g.,
+        ``WrapperPlugin`` for R1-R5 and ``OccPlugin`` for R18/R19/R27/R28) to
+        coexist cleanly inside the same DRC family.
+        """
+        qname = getattr(evaluator, "__qualname__", repr(evaluator))
+        kept: list[tuple[str, DrcEvaluatorFn]] = []
+        for f, fn in self._evaluators:
+            if f != family:
+                kept.append((f, fn))
+                continue
+            if id(fn) in self._plugin_evaluators and getattr(fn, "__qualname__", repr(fn)) != qname:
+                kept.append((f, fn))
+            else:
+                self._plugin_evaluators.discard(id(fn))
+        kept.append((family, evaluator))
+        self._plugin_evaluators.add(id(evaluator))
+        self._evaluators = kept
+
+    def register_plugin_rule(self, rule_spec: DrcRuleSpec) -> None:
+        """Dynamically register a plugin-provided ``DrcRuleSpec`` without mutating shared KB."""
+        self._plugin_rules[rule_spec.rule_id.upper()] = rule_spec
+
+    def get_rule_spec(self, rule_id: str) -> DrcRuleSpec:
+        """Resolve a rule specification checking plugin rules before built-in KB."""
+        key = rule_id.strip().upper()
+        if key in self._plugin_rules:
+            return self._plugin_rules[key]
+        return self.drc_kb.get_rule(rule_id)
+
     def registered_families(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(fam for fam, _ in self._evaluators))
+        fams = list(fam for fam, _ in self._evaluators)
+        for rs in self._plugin_rules.values():
+            fams.append(rs.family)
+        return tuple(dict.fromkeys(fams))
 
     def registered_family_coverage(self) -> dict[str, Any]:
         """Compare registered evaluators against all 23 families in ``DrcKnowledgeBase``."""
@@ -150,7 +192,7 @@ class DrcEngine:
         overrides: Mapping[str, str] | None = None,
     ) -> tuple[str, str, str]:
         """Return ``(canonical_rule_id, family, handling)`` honoring session overrides."""
-        spec = self.drc_kb.get_rule(rule_id)
+        spec = self.get_rule_spec(rule_id)
         if overrides and spec.rule_id in overrides:
             return spec.rule_id, spec.family, overrides[spec.rule_id]
         return spec.rule_id, spec.family, spec.default_handling
@@ -176,6 +218,10 @@ class DrcEngine:
                 or (rf_upper.startswith(part) and (len(rf_upper) == len(part) or rf_upper[len(part)].isdigit()))
                 or part.startswith(rf_upper)
                 for part in fam_parts
+            ) and not any(
+                rs.family.upper() == fam_up
+                and (rs.rule_id.upper().startswith(rf_upper) or rf_upper.startswith(rs.prefix.upper()))
+                for rs in self._plugin_rules.values()
             ):
                 continue
             used_families.append(fam)
@@ -204,7 +250,14 @@ class DrcEngine:
 
             callout_txt: str | None = None
             if f.callout_fields:
-                callout_txt = self.drc_kb.render_callout(canon_id, **f.callout_fields)
+                if canon_id.upper() in self._plugin_rules:
+                    pspec = self._plugin_rules[canon_id.upper()]
+                    try:
+                        callout_txt = pspec.callout_template.format(**f.callout_fields)
+                    except KeyError:
+                        callout_txt = f"{canon_id}: {f.message}"
+                else:
+                    callout_txt = self.drc_kb.render_callout(canon_id, **f.callout_fields)
 
             v = DrcViolation(
                 occurrence_id=occ_id,

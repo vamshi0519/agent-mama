@@ -141,7 +141,13 @@ class ScanTraceResult:
     t_findings: list[DrcFindingSpec] = field(default_factory=list)
     d_findings: list[DrcFindingSpec] = field(default_factory=list)
 
-    def format_chains_report(self, target_name: str | None = None) -> str:
+    def format_chains_report(
+        self,
+        target_name: str | None = None,
+        *,
+        verbose: bool = False,
+        mode_by_chain: Mapping[str, str] | None = None,
+    ) -> str:
         """Render Tessent-style summary of traced scan chains."""
         items = (
             {target_name: self.chain_reports[target_name]}
@@ -154,12 +160,23 @@ class ScanTraceResult:
         for name, rep in sorted(items.items()):
             status = "PASS" if rep.trace_complete else f"BLOCKED ({rep.blocking_reason or 'trace failed'})"
             inv_str = str(rep.inversion_count) if rep.inversion_parity_resolved else "unresolved"
+            mode_str = f" mode={mode_by_chain[name]}" if (mode_by_chain and name in mode_by_chain) else ""
+            clks_str = f" clks={','.join(rep.clock_domains)}" if rep.clock_domains else ""
             lines.append(
-                f"Chain {name}: SI={rep.scan_in} SO={rep.scan_out} SE={rep.scan_enable or '<none>'} "
-                f"len={len(rep.traced_gate_ids)} inv={inv_str} lockups={rep.lockup_count} status={status}"
+                f"Chain {name}{mode_str}: SI={rep.scan_in} SO={rep.scan_out} SE={rep.scan_enable or '<none>'} "
+                f"len={len(rep.traced_gate_ids)} inv={inv_str} lockups={rep.lockup_count}{clks_str} status={status}"
             )
             if rep.traced_instances:
                 lines.append("  cells (SI->SO): " + " -> ".join(rep.traced_instances))
+            if verbose and rep.traced_gate_ids:
+                details = []
+                for gid, hinst in zip(rep.traced_gate_ids, rep.traced_instances):
+                    se_el = self.scan_elements.get(gid)
+                    if se_el is not None:
+                        details.append(f"{hinst}({se_el.clock_domain or '?'}/{se_el.clock_edge or 'posedge'})")
+                    else:
+                        details.append(hinst)
+                lines.append(f"  order: {rep.scan_in} -> {' -> '.join(details)} -> {rep.scan_out}")
         return "\n".join(lines)
 
     def format_segments_report(self, target_name: str | None = None) -> str:
@@ -393,6 +410,10 @@ class ScanChainTracer:
         seq_membership: dict[int, list[str]] = {}
         traced_seq_set: set[int] = set()
         for ch in chains:
+            attr_len = self._attr_chain_len(ctx, ch.name)
+            expected_len = attr_len if attr_len is not None else (
+                len(ch.element_gate_ids) if len(ch.element_gate_ids) > 0 else None
+            )
             rep = self._trace_target(
                 ctx=ctx,
                 fm=fm,
@@ -401,7 +422,7 @@ class ScanChainTracer:
                 scan_in=ch.scan_in,
                 scan_out=ch.scan_out,
                 scan_enable=ch.scan_enable,
-                expected_length=len(ch.element_gate_ids) if len(ch.element_gate_ids) > 0 else self._attr_chain_len(ctx, ch.name),
+                expected_length=expected_len,
                 expected_inv=self._attr_chain_inv(ctx, ch.name),
                 shift_vals=shift_vals,
                 active_clks=active_clks,
@@ -993,7 +1014,17 @@ class ScanChainTracer:
                     break
                 if is_inverting:
                     inv_count += 1
-                next_fi = next((fi for fi in gate.fanins if self._can_reach_target(fm, fi, si_gid)), None)
+                non_ctrl = "1" if gate.gate_type in (GateType.AND, GateType.NAND) else "0"
+                next_fi = next(
+                    (
+                        fi
+                        for fi in gate.fanins
+                        if shift_vals.get(fi) != non_ctrl and self._can_reach_target(fm, fi, si_gid)
+                    ),
+                    None,
+                )
+                if next_fi is None:
+                    next_fi = next((fi for fi in gate.fanins if self._can_reach_target(fm, fi, si_gid)), None)
                 if next_fi is None:
                     # Pick sensitizable "S" fanin if exists, else first non-constant
                     next_fi = next(
@@ -1084,7 +1115,7 @@ class ScanChainTracer:
                 el_a.lockup_after = is_lock_b
                 continue
             dom_mismatch = bool(el_a.clock_domain and el_b.clock_domain and el_a.clock_domain != el_b.clock_domain)
-            edge_mismatch = el_a.clock_edge != el_b.clock_edge
+            edge_mismatch = el_a.clock_edge == "posedge" and el_b.clock_edge == "negedge"
             if dom_mismatch or edge_mismatch:
                 findings.append(
                     self._finding(

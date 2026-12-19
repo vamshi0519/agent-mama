@@ -213,6 +213,7 @@ class DesignFlattener:
         sig_drivers: dict[str, list[tuple[int, GateType]]] = {}
         pending_fanins: dict[int, list[str | int]] = {}  # gid -> list[sig_id or concrete int gid]
         po_sig_links: list[tuple[int, str]] = []  # (po_gid, sig_id)
+        cell_meta_cache: dict[str, tuple[dict[str, PinDirection], list[tuple[str, Severity, str]]]] = {}
         seen_hier_insts: set[str] = set()
         lower_cache: dict[str, CellSubGraph] = {}
 
@@ -321,41 +322,50 @@ class DesignFlattener:
             # Validate pin existence (FN3), fanin limit (FP5), & pin direction vs const/PI (FP12)
             known_pin_map: dict[str, PinDirection] = {}
             if cell_def is not None:
-                for pdef in cell_def.pins.values():
-                    known_pin_map[pdef.name] = pdef.direction
-                # FP checks on CellDef metadata
-                udps = cell_def.attributes.get("udps", ())
-                for udp in udps:
-                    for row in udp.get("rows", ()):
-                        ns = str(row.get("next_state", "x")).lower()
-                        if ns not in ("0", "1", "x", "z", "-", "?"):
-                            _emit("FP4", Severity.ERROR, f"Cell '{cname}' UDP contains invalid state symbol '{ns}'.", hier_path=hier_path)
-                clk_pins = [p for p in cell_def.pins.values() if p.is_clock or p.name.upper() in ("CK", "CLK", "CP")]
-                out_pins = [p for p in cell_def.pins.values() if p.direction == PinDirection.OUTPUT]
-                if cell_def.role in (CellRole.LOCKUP_LATCH, CellRole.LOCKUP_FLOP):
-                    if not clk_pins:
-                        _emit("FP10", Severity.WARNING, f"Lockup cell '{cname}' lacks explicit clock edge/pin.", hier_path=hier_path)
-                elif cell_def.role == CellRole.ICG:
-                    if not (clk_pins and any(p.is_scan_enable or p.name.upper() in ("TE", "EN", "E") for p in cell_def.pins.values())):
-                        _emit("FP9", Severity.ERROR, f"ICG cell '{cname}' missing clock or latch enable signature.", hier_path=hier_path)
-                elif cell_def.role == CellRole.SDFF:
-                    has_si = any(p.is_scan_in or p.name.upper() in ("SI", "SIN", "SD") for p in cell_def.pins.values())
-                    has_se = any(p.is_scan_enable or p.name.upper() in ("SE", "SEN", "TE") for p in cell_def.pins.values())
-                    if not (has_si and has_se):
-                        _emit("FP3", Severity.ERROR, f"Scan cell '{cname}' missing scan_in or scan_enable definition.", hier_path=hier_path)
-                elif cell_def.role == CellRole.DFF:
-                    if not clk_pins:
-                        _emit("FP2", Severity.ERROR, f"Sequential cell '{cname}' lacks valid clock pin definition.", hier_path=hier_path)
-                elif cell_def.role == CellRole.DLAT:
-                    if not any(p.is_clock or p.name.upper() in ("G", "EN", "GATE", "CLK") for p in cell_def.pins.values()):
-                        _emit("FP7", Severity.ERROR, f"Latch cell '{cname}' missing gate enable pin/polarity.", hier_path=hier_path)
-                elif cell_def.role in (CellRole.TIE0, CellRole.TIE1):
-                    for p in out_pins:
-                        if p.function and p.function.strip() not in ("0", "1", "1'b0", "1'b1"):
-                            _emit("FP8", Severity.ERROR, f"Tie cell '{cname}' output '{p.name}' function '{p.function}' not constant 0/1.", hier_path=hier_path)
-                elif cell_def.role == CellRole.TRISTATE:
-                    if not any(p.three_state or p.name.upper() in ("OE", "EN", "E") for p in cell_def.pins.values()):
-                        _emit("FP6", Severity.ERROR, f"Tri-state cell '{cname}' missing enable pin mapping.", hier_path=hier_path)
+                cached_meta = cell_meta_cache.get(cname)
+                if cached_meta is None:
+                    c_pin_map: dict[str, PinDirection] = {}
+                    c_fp_diags: list[tuple[str, Severity, str]] = []
+                    for pdef in cell_def.pins.values():
+                        c_pin_map[pdef.name] = pdef.direction
+                    # FP checks on CellDef metadata
+                    udps = cell_def.attributes.get("udps", ())
+                    for udp in udps:
+                        for row in udp.get("rows", ()):
+                            ns = str(row.get("next_state", "x")).lower()
+                            if ns not in ("0", "1", "x", "z", "-", "?"):
+                                c_fp_diags.append(("FP4", Severity.ERROR, f"Cell '{cname}' UDP contains invalid state symbol '{ns}'."))
+                    clk_pins = [p for p in cell_def.pins.values() if p.is_clock or p.name.upper() in ("CK", "CLK", "CP")]
+                    out_pins = [p for p in cell_def.pins.values() if p.direction == PinDirection.OUTPUT]
+                    if cell_def.role in (CellRole.LOCKUP_LATCH, CellRole.LOCKUP_FLOP):
+                        if not clk_pins:
+                            c_fp_diags.append(("FP10", Severity.WARNING, f"Lockup cell '{cname}' lacks explicit clock edge/pin."))
+                    elif cell_def.role == CellRole.ICG:
+                        if not (clk_pins and any(p.is_scan_enable or p.name.upper() in ("TE", "EN", "E") for p in cell_def.pins.values())):
+                            c_fp_diags.append(("FP9", Severity.ERROR, f"ICG cell '{cname}' missing clock or latch enable signature."))
+                    elif cell_def.role == CellRole.SDFF:
+                        has_si = any(p.is_scan_in or p.name.upper() in ("SI", "SIN", "SD") for p in cell_def.pins.values())
+                        has_se = any(p.is_scan_enable or p.name.upper() in ("SE", "SEN", "TE") for p in cell_def.pins.values())
+                        if not (has_si and has_se):
+                            c_fp_diags.append(("FP3", Severity.ERROR, f"Scan cell '{cname}' missing scan_in or scan_enable definition."))
+                    elif cell_def.role == CellRole.DFF:
+                        if not clk_pins:
+                            c_fp_diags.append(("FP2", Severity.ERROR, f"Sequential cell '{cname}' lacks valid clock pin definition."))
+                    elif cell_def.role == CellRole.DLAT:
+                        if not any(p.is_clock or p.name.upper() in ("G", "EN", "GATE", "CLK") for p in cell_def.pins.values()):
+                            c_fp_diags.append(("FP7", Severity.ERROR, f"Latch cell '{cname}' missing gate enable pin/polarity."))
+                    elif cell_def.role in (CellRole.TIE0, CellRole.TIE1):
+                        for p in out_pins:
+                            if p.function and p.function.strip() not in ("0", "1", "1'b0", "1'b1"):
+                                c_fp_diags.append(("FP8", Severity.ERROR, f"Tie cell '{cname}' output '{p.name}' function '{p.function}' not constant 0/1."))
+                    elif cell_def.role == CellRole.TRISTATE:
+                        if not any(p.three_state or p.name.upper() in ("OE", "EN", "E") for p in cell_def.pins.values()):
+                            c_fp_diags.append(("FP6", Severity.ERROR, f"Tri-state cell '{cname}' missing enable pin mapping."))
+                    cached_meta = (c_pin_map, c_fp_diags)
+                    cell_meta_cache[cname] = cached_meta
+                known_pin_map, cached_fp_diags = cached_meta
+                for fp_rule, fp_sev, fp_msg in cached_fp_diags:
+                    _emit(fp_rule, fp_sev, fp_msg, hier_path=hier_path)
 
             in_pin_sigs: dict[str, str] = {}
             out_pin_sigs: dict[str, str] = {}

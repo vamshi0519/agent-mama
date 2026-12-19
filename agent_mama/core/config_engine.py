@@ -609,7 +609,7 @@ class ConfigSchemaRegistry:
                 allow_id=False,
                 repeatable=False,
                 properties=(
-                    PropertySchema("module_type", "enum", enum_values=("block", "sub_block", "chip", "core"), default="block"),
+                    PropertySchema("module_type", "enum", enum_values=("block", "sub_block", "chip", "core", "occ"), default="block"),
                     PropertySchema("include_elements", "list"),
                 ),
                 description="Ch. 11 TCD scan interface description.",
@@ -620,7 +620,7 @@ class ConfigSchemaRegistry:
                 require_id=True,
                 repeatable=True,
                 properties=(
-                    PropertySchema("type", "enum", enum_values=("internal", "external", "edt", "bscan"), default="internal"),
+                    PropertySchema("type", "enum", enum_values=("internal", "external", "edt", "bscan", "occ"), default="internal"),
                     PropertySchema("traceable", "bool", default=True),
                 ),
                 description="Scan mode definition inside Core/Scan.",

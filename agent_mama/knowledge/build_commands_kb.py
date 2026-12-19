@@ -406,7 +406,7 @@ def _detailed_commands() -> list[dict[str, Any]]:
         _cmd("write_scan_order", "Ch.4", "scan", "Writes an IEEE/LEF-DEF ScanDEF file for physical scan reordering.", contexts=("dft -scan",), modes=("analysis", "insertion")),
         _cmd("report_scan_elements", "Ch.4", "scan", "Reports scannable and non-scannable flops with exclusion reasons.", contexts=("dft -scan", "patterns -scan"), modes=("analysis", "insertion")),
         _cmd("report_scan_chains", "Ch.4", "scan", "Reports scan chain lengths, domains, clocks, and lockup cells.", contexts=("dft -scan", "patterns -scan"), modes=("analysis", "insertion")),
-        _cmd("report_scan_modes", "Ch.4", "scan", "Reports configured scan modes and active chain mappings.", contexts=("dft -scan",), modes=("analysis", "insertion")),
+        _cmd("report_scan_modes", "Ch.4", "scan", "Reports configured scan modes and active chain mappings.", contexts=("dft -scan", "patterns -scan"), modes=("analysis", "insertion")),
 
         # --- Ch. 5: ATPG, Patterns, Simulation, Diagnosis, Plugins ---
         _cmd("import_scan_mode", "Ch.5", "atpg", "Imports a scan mode .tcd/.testproc/.dofile configuration into patterns -scan.", contexts=("patterns -scan",), modes=("setup",)),

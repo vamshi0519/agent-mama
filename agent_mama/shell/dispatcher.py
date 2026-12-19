@@ -13,6 +13,43 @@ import io
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from agent_mama.atpg.atpg_engine import (
+    AtpgEngine,
+    ChainTestOptions,
+    ContentionHandlingOptions,
+    RandomPatternOptions,
+)
+from agent_mama.atpg.bit_parallel_sim import BitParallelFaultSimulator, FaultSimOptions
+from agent_mama.atpg.compactor import (
+    AtpgFillOptions,
+    CompactionOptions,
+    MultipleDetectionOptions,
+    PatternCompactor,
+    apply_atpg_fill,
+    order_pattern_set,
+)
+from agent_mama.atpg.podem import (
+    AtpgConstraintSpec,
+    PodemGenerator,
+    PodemOptions,
+)
+from agent_mama.atpg.seq_atpg import (
+    SequentialAtpgOptions,
+    simulate_sequential_patterns,
+)
+from agent_mama.atpg.transition_atpg import (
+    TransitionAtpgOptions,
+    simulate_transition_patterns,
+)
+from agent_mama.atpg.fault_manager import (
+    FaultManager,
+    FaultSamplingOptions,
+    compare_fault_lists,
+    format_fault_classes_report,
+    format_faults_report,
+    read_faults_file,
+    write_faults_file,
+)
 from agent_mama.core.attributes import AttributeRegistry, resolve_object_parent_chain
 from agent_mama.core.checkpoint import (
     CheckpointManager,
@@ -26,7 +63,8 @@ from agent_mama.core.elaborator import DesignElaborationManager, ElaborationOpti
 from agent_mama.core.equivalence import SynthesisManager
 from agent_mama.core.liberty_parser import register_liberty_parser
 from agent_mama.core.library_parser import CellLibraryRegistry
-from agent_mama.core.models import DrcViolation, ScanChain, ScanMode
+from agent_mama.core.models import DrcViolation, FaultClass, FaultStatistics, ScanChain, ScanMode
+from agent_mama.core.patterns_spec import PatternsSpecManager
 from agent_mama.core.procfile_engine import ProcfileManager, PulseSpec
 from agent_mama.core.scandef_param import ParameterFileManager, ScanDefManager
 from agent_mama.core.sdc_upf_parser import SdcManager, UpfManager, check_sdc_consistency
@@ -34,6 +72,55 @@ from agent_mama.core.tcelllib_parser import register_tcelllib_parser, write_cell
 from agent_mama.core.tcd_engine import TcdManager, import_scan_mode_from_tcd, verify_tcd_scan
 from agent_mama.core.tsdb import TsdbManager
 from agent_mama.core.verilog_cell_parser import register_verilog_cell_parser
+from agent_mama.shell.commands_atpg_sim import (
+    execute_add_waveform_cursor,
+    execute_add_waveform_signals,
+    execute_analyze_fault,
+    execute_analyze_simulation_mismatches,
+    execute_check_patterns_specification,
+    execute_check_testbench_simulations,
+    execute_clear_diagnosis,
+    execute_clear_waveform_cursors,
+    execute_compare_simulation_waveforms,
+    execute_create_patterns_specification,
+    execute_delete_patterns_specification,
+    execute_delete_sdf,
+    execute_diagnose_failures,
+    execute_display_diagnosis_report,
+    execute_get_diagnosis_options,
+    execute_get_pattern_filtering,
+    execute_get_sdf_options,
+    execute_get_simulation_options,
+    execute_get_vcd_options,
+    execute_jump_waveform_mismatch,
+    execute_jump_waveform_time,
+    execute_load_waveform_vcd,
+    execute_process_patterns_specification,
+    execute_read_failures,
+    execute_read_patterns,
+    execute_read_sdf,
+    execute_remove_waveform_signals,
+    execute_report_mismatch_sources,
+    execute_report_patterns_specification,
+    execute_report_sdf,
+    execute_report_simulation_logs,
+    execute_report_statistics,
+    execute_report_timing_violations,
+    execute_reset_pattern_filtering,
+    execute_run_testbench_simulations,
+    execute_set_diagnosis_options,
+    execute_set_pattern_filtering,
+    execute_set_sdf_options,
+    execute_set_simulation_options,
+    execute_set_vcd_options,
+    execute_set_waveform_radix,
+    execute_simulate_patterns,
+    execute_verify_patterns,
+    execute_write_diagnosis,
+    execute_write_failures,
+    execute_write_patterns,
+    execute_write_vcd,
+)
 from agent_mama.core.verilog_writer import WriteDesignOptions, write_design
 from agent_mama.dft.drc_engine import (
     DrcContext,
@@ -75,8 +162,10 @@ from agent_mama.dft.drc_rules_trace import (
 )
 from agent_mama.dft.flattener import DesignFlattener, FlatteningOptions, FlatteningResult
 from agent_mama.dft.learning import LearningResult, StaticLearningEngine
+from agent_mama.dft.plugins import DftPlugin, DftPluginRegistry, bind_edt_chain_gate_ids
 from agent_mama.dft.scan_inserter import (
     LockupOptions,
+    MultibitScanOptions,
     ScanChainFamilySpec,
     ScanChainPlanner,
     ScanEnableSpec,
@@ -87,6 +176,10 @@ from agent_mama.dft.scan_inserter import (
     ScanPlanReport,
     ScanSignalTemplates,
     SiPipeliningOptions,
+    format_traced_scan_volume_report,
+    generate_atpg_setup,
+    render_scan_setup_script,
+    simulate_serial_shift,
 )
 from agent_mama.dft.testability_fixer import (
     BidiTristateAnalyzer,
@@ -108,7 +201,22 @@ from agent_mama.errors import (
 )
 from agent_mama.knowledge import CommandSpec, SwitchSpec, compute_min_prefixes
 from agent_mama.shell.collections import CollectionManager
+from agent_mama.shell.commands_dft_spec import (
+    execute_create_dft_specification,
+    execute_delete_dft_specification,
+    execute_get_dft_specification,
+    execute_process_dft_specification,
+    execute_read_dft_specification,
+    execute_report_dft_specification,
+    execute_set_dft_specification_requirements,
+    execute_validate_dft_specification,
+    execute_write_dft_specification,
+    postprocess_edt_atpg_patterns,
+    register_builtin_dft_plugins,
+    register_plugin_on_dispatcher,
+)
 from agent_mama.shell.commands_edit import NetlistEditor
+from agent_mama.shell.commands_visualizer import VisualizerBridge, register_visualizer_commands
 from agent_mama.shell.session import (
     ContextSpec,
     DesignLevelFlag,
@@ -309,6 +417,7 @@ def _default_supplemental_switches() -> dict[str, tuple[SwitchSpec, ...]]:
                 "get_gate_pins",
                 "get_clocks",
                 "get_scan_elements",
+                "get_faults",
             )
         },
         "get_cells": _make_switches(
@@ -737,6 +846,24 @@ def _default_supplemental_switches() -> dict[str, tuple[SwitchSpec, ...]]:
                 ("-replace", False, False, False, "flag", (), "Overwrite existing output file(s)."),
             ]
         ),
+        "set_context": _make_switches(
+            [
+                ("context", True, True, False, "enum", ("dft", "patterns"), "Primary tool context."),
+                ("-scan", False, False, False, "flag", (), "Select scan insertion or scan ATPG sub-context."),
+                ("-edt", False, False, False, "flag", (), "Select EDT scan compression sub-context."),
+                ("-test_points", False, False, False, "flag", (), "Select test point / LBIST analysis sub-context."),
+                ("-ijtag", False, False, False, "flag", (), "Select IEEE 1687 IJTAG network sub-context."),
+                ("-boundary_scan", False, False, False, "flag", (), "Select IEEE 1149.1/1149.6 boundary scan sub-context."),
+                ("-bscan", False, False, False, "flag", (), "Alias for -boundary_scan sub-context."),
+                ("-memory_bist", False, False, False, "flag", (), "Select MemoryBIST sub-context."),
+                ("-logic_bist", False, False, False, "flag", (), "Select LogicBIST sub-context."),
+                ("-scan_retargeting", False, False, False, "flag", (), "Select core-to-top scan pattern retargeting."),
+                ("-scan_diagnosis", False, False, False, "flag", (), "Select scan failure diagnosis sub-context."),
+                ("-rtl", False, False, False, "flag", (), "Allow behavioral RTL elaboration and synthesis."),
+                ("-no_rtl", False, False, False, "flag", (), "Restrict design loading to gate-level netlists."),
+                ("-force", False, False, False, "flag", (), "Force context switch when unsaved modules/patterns exist."),
+            ]
+        ),
         # Stage D Phase 27 TSDB Engine Commands
         "set_tsdb_output_directory": _make_switches(
             [("directory", True, True, False, "dir", (), "Destination TSDB root directory path.")]
@@ -1007,6 +1134,7 @@ def _default_supplemental_switches() -> dict[str, tuple[SwitchSpec, ...]]:
                 ("mode_name", True, False, False, "string", (), "Mode ID inside Core/Scan to import (all if omitted)."),
                 ("-core", False, False, False, "string", (), "Source core name in loaded TCDs."),
                 ("-prefix", False, False, False, "string", (), "Optional prefix for imported mode/chain names."),
+                ("-fast_capture_mode", False, False, False, "enum", ("on", "off"), "Enable fast OCC capture clock propagation."),
             ]
         ),
         "create_core_description": _make_switches(
@@ -1139,7 +1267,11 @@ def _default_supplemental_switches() -> dict[str, tuple[SwitchSpec, ...]]:
         ),
         "get_atpg_timing_options": _make_switches([]),
         "set_external_capture_options": _make_switches(
-            [("-mode", False, False, False, "string", (), "External capture option mode.")]
+            [
+                ("-mode", False, False, False, "string", (), "External capture option mode."),
+                ("-pll_cycles", False, False, False, "int", (), "Number of PLL fast capture pulses per window."),
+                ("-fast_capture_mode", False, False, False, "enum", ("on", "off"), "Enable or disable fast OCC capture."),
+            ]
         ),
         "get_external_capture_options": _make_switches([]),
         "get_atpg_launch_capture_ratio": _make_switches([]),
@@ -1278,14 +1410,75 @@ def _default_supplemental_switches() -> dict[str, tuple[SwitchSpec, ...]]:
         "write_patterns": _make_switches(
             [
                 ("file", True, False, False, "file", (), "Destination pattern file path."),
-                ("-verilog", False, False, False, "flag", (), "Write Verilog simulation testbench."),
+                ("-verilog", False, False, False, "flag", (), "Write Verilog self-checking testbench bundle."),
                 ("-stil", False, False, False, "flag", (), "Write IEEE 1450 STIL patterns."),
+                ("-stil_version", False, False, False, "enum", ("2005", "1999"), "STIL standard version (2005 or 1999)."),
                 ("-wgl", False, False, False, "flag", (), "Write WGL patterns."),
-                ("-ascii", False, False, False, "flag", (), "Write ASCII .pat patterns."),
+                ("-ascii", False, False, False, "flag", (), "Write Tessent ASCII .pat patterns."),
+                ("-binary", False, False, False, "flag", (), "Write CRC-verified compact binary patterns."),
+                ("-patdb", False, False, False, "flag", (), "Write gzip-compressed .patdb pattern database."),
                 ("-parallel", False, False, False, "flag", (), "Emit parallel-load simulation patterns."),
                 ("-serial", False, False, False, "flag", (), "Emit serial shift simulation patterns."),
+                ("-Begin", False, False, False, "int", (), "Inclusive starting pattern index."),
+                ("-End", False, False, False, "int", (), "Inclusive ending pattern index."),
+                ("-Range", False, False, False, "string", (), "Pattern range slice (start:end, start-end, start..end)."),
+                ("-Sample", False, False, False, "int", (), "Sample every Nth pattern within range."),
+                ("-pattern_sets", False, False, True, "string", (), "Select pattern sets (chain, scan)."),
+                ("-MAXloads", False, False, False, "int", (), "Maximum patterns/loads per .vec chunk."),
+                ("-NOPadding", False, False, False, "flag", (), "Disable chain-length vector padding."),
+                ("-PAD0", False, False, False, "flag", (), "Pad shorter scan chain vectors with 0 (default)."),
+                ("-PAD1", False, False, False, "flag", (), "Pad shorter scan chain vectors with 1."),
                 ("-exclude_unused", False, False, True, "string", (), "Unused pin/signal names to prune under ALL_EXCLUDE_UNUSED."),
-                ("-replace", False, False, False, "flag", (), "Overwrite existing pattern file."),
+                ("-replace", False, False, False, "flag", (), "Overwrite existing pattern and sidecar files."),
+            ]
+        ),
+        "read_patterns": _make_switches(
+            [
+                ("file", True, True, False, "file", (), "External pattern file path to read."),
+                ("-stil", False, False, False, "flag", (), "Parse input file as IEEE 1450 STIL."),
+                ("-wgl", False, False, False, "flag", (), "Parse input file as WGL."),
+                ("-ascii", False, False, False, "flag", (), "Parse input file as Tessent ASCII .pat."),
+                ("-binary", False, False, False, "flag", (), "Parse input file as binary pattern file."),
+                ("-patdb", False, False, False, "flag", (), "Parse input file as .patdb archive."),
+                ("-external", False, False, False, "flag", (), "Treat loaded patterns as external test vectors."),
+                ("-ignore_errors", False, False, False, "flag", (), "Ignore structural alignment mismatches."),
+            ]
+        ),
+        "create_patterns_specification": _make_switches(
+            [
+                ("-design_id", False, False, False, "string", (), "Design ID qualifier for TSDB patterns/."),
+                ("-pattern_id", False, False, False, "string", (), "Identifier for PatternsSpecification container."),
+                ("-fault_type", False, False, True, "string", (), "Fault model(s) for TestStep sequence (stuck, transition, iddq)."),
+                ("-parallel", False, False, False, "flag", (), "Enable parallel Verilog testbench generation."),
+                ("-serial", False, False, False, "flag", (), "Enable serial shift Verilog testbench generation."),
+                ("-stil", False, False, False, "flag", (), "Also emit IEEE 1450 STIL patterns."),
+                ("-wgl", False, False, False, "flag", (), "Also emit WGL patterns."),
+                ("-ascii", False, False, False, "flag", (), "Also emit Tessent ASCII .pat files."),
+                ("-patdb", False, False, False, "flag", (), "Also emit gzip .patdb archives."),
+                ("-skewed_load", False, False, False, "flag", (), "Enable LOS skewed-load for transition steps."),
+                ("-sdf", False, False, False, "file", (), "Optional SDF file path stored in SdfInfo."),
+                ("-max_loads", False, False, False, "int", (), "Maximum loads per .vec chunk."),
+                ("-replace", False, False, False, "flag", (), "Overwrite an existing PatternsSpecification with the same ID."),
+            ]
+        ),
+        "process_patterns_specification": _make_switches(
+            [
+                ("-pattern_id", False, False, False, "string", (), "Target PatternsSpecification ID to execute."),
+                ("-tsdb_outdir", False, False, False, "file", (), "Override TSDB output root directory."),
+                ("-replace", False, False, False, "flag", (), "Overwrite existing generated pattern artifacts."),
+                ("-ignore_errors", False, False, False, "flag", (), "Bypass strict specification validation checks."),
+            ]
+        ),
+        "report_patterns_specification": _make_switches(
+            [("-pattern_id", False, False, False, "string", (), "Optional PatternsSpecification ID filter.")]
+        ),
+        "check_patterns_specification": _make_switches(
+            [("-pattern_id", False, False, False, "string", (), "Optional PatternsSpecification ID to validate.")]
+        ),
+        "delete_patterns_specification": _make_switches(
+            [
+                ("-pattern_id", False, False, False, "string", (), "Target PatternsSpecification ID to delete."),
+                ("-all", False, False, False, "flag", (), "Delete all PatternsSpecification trees."),
             ]
         ),
         # --- Stage F Phase 35: Design Flattener (create_flat_model) ---
@@ -1406,6 +1599,7 @@ def _default_supplemental_switches() -> dict[str, tuple[SwitchSpec, ...]]:
         "report_scan_chains": _make_switches(
             [
                 ("chain_name", True, False, False, "string", (), "Optional scan chain filter."),
+                ("-mode", False, False, False, "string", (), "Optional scan mode filter."),
                 ("-verbose", False, False, False, "flag", (), "Include detailed cell order."),
             ]
         ),
@@ -1441,6 +1635,7 @@ def _default_supplemental_switches() -> dict[str, tuple[SwitchSpec, ...]]:
             [
                 ("chain_name", True, False, False, "string", (), "Optional scan chain to verify."),
                 ("-ignore_errors", False, False, False, "flag", (), "Do not raise on trace errors."),
+                ("-simulate_shift", False, False, False, "flag", (), "Run multi-phase serial shift & hold-race check."),
             ]
         ),
         "report_shadow_cells": _make_switches(
@@ -1749,6 +1944,9 @@ def _default_supplemental_switches() -> dict[str, tuple[SwitchSpec, ...]]:
                 ("-order_falling_before_rising", False, False, False, "enum", ("on", "off"), "Place falling-edge cells before rising-edge."),
                 ("-preserve_segments", False, False, False, "enum", ("on", "off"), "Keep add_scan_segments intact."),
                 ("-clock_edge_policy", False, False, False, "enum", ("mixed", "posedge", "negedge"), "Allowed clock edge policy."),
+                ("-lockup_cell_type", False, False, False, "enum", ("latch", "flop"), "Lockup cell kind (latch or flop)."),
+                ("-si_pipelining", False, False, False, "string", (), "Enable or set SI/SO pipeline stages (on/off or integer)."),
+                ("-si_pipelining_type", False, False, False, "enum", ("posedge", "negedge", "head", "tail", "both"), "Pipeline clock edge or head/tail placement."),
             ]
         ),
         "create_scan_chain_family": _make_switches(
@@ -1818,12 +2016,641 @@ def _default_supplemental_switches() -> dict[str, tuple[SwitchSpec, ...]]:
         "report_scan_volume": _make_switches(
             [("-patterns", False, False, False, "int", (), "Pattern count estimate for shift cycle calculation.")]
         ),
+        "set_multibit_scan_options": _make_switches(
+            [
+                ("-enabled", False, False, False, "enum", ("on", "off"), "Enable or disable multi-bit scan tray stitching."),
+                ("-internal_stitch", False, False, False, "enum", ("on", "off"), "Stitch bits internally in multi-SI trays."),
+                ("-split_multibit", False, False, False, "enum", ("on", "off"), "Split multi-bit trays across chains."),
+                ("-max_tray_bits", False, False, False, "int", (), "Maximum bits allowed per multi-bit scan tray."),
+            ]
+        ),
+        "get_multibit_scan_options": _make_switches([]),
         "insert_test_logic": _make_switches(
             [
                 ("-write_in_tsdb", False, False, False, "enum", ("on", "off"), "Persist scan-inserted design in tsdb_outdir."),
+                ("-design_id", False, False, False, "string", (), "TSDB design_id when -write_in_tsdb on (default gate)."),
                 ("-scan", False, False, False, "enum", ("on", "off"), "Perform FF-to-SDFF replacement & scan chain stitching."),
                 ("-si_connections", False, False, False, "list", (), "Explicit top-level scan-in ports for stitched chains."),
                 ("-so_connections", False, False, False, "list", (), "Explicit top-level scan-out ports for stitched chains."),
+                ("-lockup_cell_type", False, False, False, "enum", ("latch", "flop"), "Override lockup cell kind (latch or flop)."),
+                ("-si_pipelining", False, False, False, "string", (), "Enable or set SI/SO pipeline stages (on/off or integer)."),
+                ("-si_pipelining_type", False, False, False, "enum", ("posedge", "negedge", "head", "tail", "both"), "Pipeline clock edge or head/tail placement."),
+            ]
+        ),
+        "write_atpg_setup": _make_switches(
+            [
+                ("base_path", True, True, False, "file", (), "Output path basename for <base>.dofile/.testproc/.tcd."),
+                ("-mode", False, False, False, "string", (), "Target scan mode name (defaults to primary/all modes)."),
+                ("-design_id", False, False, False, "string", (), "Design ID embedded in generated .tcd."),
+                ("-scandef", False, False, False, "flag", (), "Also emit <base>.scandef alongside ATPG setup files."),
+                ("-verilog", False, False, False, "flag", (), "Also emit <base>.vg alongside ATPG setup files."),
+                ("-replace", False, False, False, "flag", (), "Overwrite existing generated collateral files."),
+            ]
+        ),
+        "write_scan_setup": _make_switches(
+            [
+                ("output_file", True, False, False, "file", (), "Destination scan setup Tcl script path."),
+                ("-mode", False, False, False, "string", (), "Restrict exported modes to specific ScanMode."),
+                ("-replace", False, False, False, "flag", (), "Overwrite existing output file."),
+            ]
+        ),
+        # --- Stage H Phase 51: Fault List Generator, Collapsing & I/O ---
+        "set_fault_type": _make_switches(
+            [
+                ("fault_type", True, True, False, "enum", ("stuck", "transition", "iddq", "toggle"), "Fault model name."),
+            ]
+        ),
+        "get_fault_type": _make_switches([]),
+        "set_fault_mode": _make_switches(
+            [
+                ("mode", True, True, False, "enum", ("full", "collapsed"), "Fault collapsing mode."),
+            ]
+        ),
+        "get_fault_mode": _make_switches([]),
+        "add_nofaults": _make_switches(
+            [
+                ("targets", True, True, True, "list", (), "Module, instance, or pin targets to exclude."),
+                ("-stuck", False, False, False, "enum", ("0", "1"), "Restrict exclusion to stuck-at 0 or 1."),
+            ]
+        ),
+        "delete_nofaults": _make_switches(
+            [
+                ("targets", True, False, True, "list", (), "Nofault targets to remove."),
+                ("-all", False, False, False, "flag", (), "Clear all nofault exclusions."),
+            ]
+        ),
+        "report_nofaults": _make_switches([]),
+        "set_fault_sampling": _make_switches(
+            [
+                ("percentage", True, False, False, "float", (), "Sampling percentage (0 < p <= 100)."),
+                ("-percentage", False, False, False, "float", (), "Sampling percentage (0 < p <= 100)."),
+                ("-seed", False, False, False, "int", (), "Deterministic RNG seed."),
+            ]
+        ),
+        "get_fault_sampling": _make_switches([]),
+        "create_faults": _make_switches(
+            [
+                ("-no_learning", False, False, False, "flag", (), "Skip static TI/BL pre-classification from learning."),
+            ]
+        ),
+        "delete_faults": _make_switches([]),
+        "read_faults": _make_switches(
+            [
+                ("file", True, True, False, "file", (), "Path to external .faults or .faults.gz file."),
+                ("-replace", False, False, False, "flag", (), "Replace current fault list in session."),
+                ("-retain_code", False, False, False, "flag", (), "Retain imported fault class codes."),
+            ]
+        ),
+        "write_faults": _make_switches(
+            [
+                ("file", True, True, False, "file", (), "Output .faults or .faults.gz path."),
+                ("-replace", False, False, False, "flag", (), "Overwrite existing fault file."),
+            ]
+        ),
+        "set_fault_status": _make_switches(
+            [
+                ("target", True, True, False, "string", (), "Hier pin pattern or fault ID to update."),
+                ("-class", False, False, False, "string", (), "Target fault class (DS, DI, AU, RE, TI, BL, UU, ND)."),
+                ("-type", False, False, False, "string", (), "Optional fault type filter (SA0, SA1, STR, STF, TOGGLE, IDDQ)."),
+            ]
+        ),
+        "report_fault_classes": _make_switches([]),
+        "compare_fault_lists": _make_switches(
+            [
+                ("file1", True, True, False, "file", (), "Reference .faults or .faults.gz file."),
+                ("file2", True, False, False, "file", (), "Second fault file (defaults to active session faults)."),
+            ]
+        ),
+        "report_faults": _make_switches(
+            [
+                ("pattern", True, False, False, "string", (), "Optional pin pattern filter."),
+                ("-class", False, False, False, "string", (), "Filter by Tessent fault class."),
+                ("-type", False, False, False, "string", (), "Filter by fault type (SA0, SA1, STR, STF, TOGGLE, IDDQ)."),
+                ("-module", False, False, False, "string", (), "Optional module/instance scope filter."),
+            ]
+        ),
+        # --- Stage H Phase 52: 64-Bit Bit-Parallel Fault Simulation ---
+        "set_possible_credit": _make_switches(
+            [
+                ("credit", True, False, False, "float", (), "Possible-detect credit percentage (0..100)."),
+                ("-credit", False, False, False, "float", (), "Possible-detect credit percentage (0..100)."),
+            ]
+        ),
+        "get_possible_credit": _make_switches([]),
+        "simulate_patterns": _make_switches(
+            [
+                ("-source", False, False, False, "enum", ("internal", "random", "external", "bist"), "Pattern source to fault-simulate."),
+                ("-store_patterns", False, False, False, "enum", ("all", "effective", "none"), "Pattern retention policy (all, effective, none)."),
+                ("-pattern_set", False, False, False, "string", (), "Optional pattern set name."),
+                ("-patterns", False, False, False, "int", (), "Pattern count for random/BIST simulation."),
+                ("-seed", False, False, False, "int", (), "Deterministic PRNG seed for random/BIST simulation."),
+            ]
+        ),
+        # --- Stage H Phase 53: Chain Test & Random Pattern ATPG ---
+        "set_chain_test": _make_switches(
+            [
+                ("state", True, False, False, "enum", ("on", "off"), "Enable or disable chain test pattern."),
+                ("-sequence", False, False, False, "string", (), "Repeating binary chain-test sequence (default 0011)."),
+                ("-on", False, False, False, "flag", (), "Enable chain test generation."),
+                ("-off", False, False, False, "flag", (), "Disable chain test generation."),
+            ]
+        ),
+        "get_chain_test": _make_switches([]),
+        "set_random_patterns": _make_switches(
+            [
+                ("state", True, False, False, "enum", ("on", "off"), "Enable or disable Phase 1 random pattern pass."),
+                ("-enabled", False, False, False, "enum", ("on", "off"), "Enable or disable Phase 1 random pattern pass."),
+                ("-batch_size", False, False, False, "int", (), "Patterns simulated per pass (default 64)."),
+                ("-max_passes", False, False, False, "int", (), "Maximum random passes (default 16)."),
+                ("-min_detect_pct", False, False, False, "float", (), "Stop cutoff % of remaining ND faults (default 0.5)."),
+                ("-seed", False, False, False, "int", (), "Deterministic PRNG seed."),
+                ("-skip_on_constraints", False, False, False, "enum", ("on", "off"), "Skip random pass when constraints exist."),
+            ]
+        ),
+        "get_random_patterns": _make_switches([]),
+        "set_contention_handling": _make_switches(
+            [
+                ("mode", True, False, False, "enum", ("off", "report", "prevent", "abort"), "Bus contention handling policy."),
+                ("-bus", False, False, False, "enum", ("off", "report", "prevent", "abort"), "Bus contention handling policy."),
+                ("-skip_random", False, False, False, "enum", ("on", "off"), "Skip Phase 1 random pass when prevention is active."),
+            ]
+        ),
+        "get_contention_handling": _make_switches([]),
+        "create_patterns": _make_switches(
+            [
+                ("-auto", False, False, False, "flag", (), "Run full enabled ATPG flow automatically."),
+                ("-chain_test", False, False, False, "enum", ("on", "off"), "Override chain test generation."),
+                ("-random", False, False, False, "enum", ("on", "off"), "Override Phase 1 random simulation."),
+                ("-deterministic", False, False, False, "enum", ("on", "off"), "Override Phase 2 deterministic PODEM solver."),
+            ]
+        ),
+        "report_patterns": _make_switches(
+            [
+                ("-summary", False, False, False, "flag", (), "Print compact summary only."),
+                ("-type", False, False, False, "string", (), "Filter summary by PatternType (chain_test, basic_scan, ...)."),
+            ]
+        ),
+        "delete_patterns": _make_switches([]),
+        # --- Stage H Phase 54: Deterministic PODEM / FAN ATPG ---
+        "set_abort_limit": _make_switches(
+            [
+                ("limit", True, False, False, "int", (), "Per-fault PODEM backtrack abort limit."),
+                ("-limit", False, False, False, "int", (), "Per-fault PODEM backtrack abort limit."),
+            ]
+        ),
+        "get_abort_limit": _make_switches([]),
+        "set_atpg_limits": _make_switches(
+            [
+                ("-abort_limit", False, False, False, "int", (), "Per-fault backtrack abort limit."),
+                ("-patterns", False, False, False, "int", (), "Maximum deterministic PODEM patterns (0=unlimited)."),
+                ("-cpu_time", False, False, False, "float", (), "Deterministic CPU budget in seconds (0=unlimited)."),
+                ("-x_fill", False, False, False, "enum", ("random", "0", "1", "X"), "Don't-care bit fill mode."),
+                ("-unique_sensitization", False, False, False, "enum", ("on", "off"), "Enable FAN unique-sensitization implication."),
+                ("-sequential", False, False, False, "int", (), "Maximum sequential unrolling depth (0..32)."),
+                ("-ram_depth", False, False, False, "int", (), "Maximum RAM sequential write-read depth."),
+            ]
+        ),
+        "get_atpg_limits": _make_switches([]),
+        "get_atpg_sequential_depth": _make_switches([]),
+        "get_atpg_ram_depth": _make_switches([]),
+        "set_pattern_type": _make_switches(
+            [
+                ("mode", True, False, False, "enum", ("basic_scan", "clock_sequential", "multiple_load"), "Active pattern generation mode."),
+                ("-sequential", False, False, False, "int", (), "Sequential time-frame capture depth (2..8+)."),
+                ("-multiple_load", False, False, False, "enum", ("on", "off"), "Allow scan reload between sequential capture cycles."),
+                ("-ram_sequential", False, False, False, "enum", ("on", "off"), "Enable RAM sequential write-read ATPG."),
+                ("-transparent_latches", False, False, False, "enum", ("on", "off"), "Enable D6/seq_transparent latch propagation."),
+            ]
+        ),
+        "get_pattern_type": _make_switches([]),
+        "set_ram_sequential_options": _make_switches(
+            [
+                ("state", True, False, False, "enum", ("on", "off"), "Enable or disable RAM sequential ATPG."),
+                ("-enabled", False, False, False, "enum", ("on", "off"), "Enable or disable RAM sequential ATPG."),
+                ("-depth", False, False, False, "int", (), "Sequential RAM write-to-read frame depth."),
+            ]
+        ),
+        "get_ram_sequential_options": _make_switches([]),
+        "add_atpg_constraints": _make_switches(
+            [
+                ("arg1", True, True, False, "string", (), "Signal/pin name or binary value (0/1)."),
+                ("arg2", True, False, False, "string", (), "Binary value (0/1) or signal/pin name."),
+                ("-C0", False, False, False, "flag", (), "Constrain target signal to logic 0."),
+                ("-C1", False, False, False, "flag", (), "Constrain target signal to logic 1."),
+                ("-value", False, False, False, "enum", ("0", "1", "CT0", "CT1"), "Explicit binary constraint value."),
+                ("-module", False, False, False, "string", (), "Optional module scope for internal signal constraint."),
+            ]
+        ),
+        "delete_atpg_constraints": _make_switches(
+            [
+                ("signal", True, False, False, "string", (), "Signal name to delete (defaults to clearing all)."),
+                ("-all", False, False, False, "flag", (), "Delete all ATPG constraints."),
+            ]
+        ),
+        "report_atpg_constraints": _make_switches([]),
+        "identify_redundant_faults": _make_switches(
+            [
+                ("-abort_limit", False, False, False, "int", (), "Optional override backtrack abort limit."),
+                ("-report", False, False, False, "flag", (), "Include detailed list of proven RE/AU faults."),
+            ]
+        ),
+        "report_aborted_faults": _make_switches(
+            [
+                ("-class", False, False, False, "enum", ("UC", "UO", "ALL"), "Filter aborted faults (UC, UO, or ALL)."),
+            ]
+        ),
+        # --- Stage H Phase 56: Transition Delay ATPG (LOC & LOS) & SDC Masking ---
+        "set_skewed_load": _make_switches(
+            [
+                ("state", True, False, False, "enum", ("on", "off"), "Enable Launch-on-Shift (LOS) transition ATPG."),
+                ("-on", False, False, False, "flag", (), "Enable Launch-on-Shift (LOS)."),
+                ("-off", False, False, False, "flag", (), "Disable Launch-on-Shift (use LOC)."),
+            ]
+        ),
+        "get_skewed_load": _make_switches([]),
+        "set_transition_holdpi": _make_switches(
+            [
+                ("state", True, False, False, "enum", ("on", "off"), "Hold primary inputs constant between V1 and V2."),
+                ("-on", False, False, False, "flag", (), "Enable holdpi."),
+                ("-off", False, False, False, "flag", (), "Disable holdpi."),
+            ]
+        ),
+        "get_transition_holdpi": _make_switches([]),
+        "get_atpg_transition_mode": _make_switches([]),
+        "get_atpg_launch_capture_ratio": _make_switches([]),
+        # --- Stage H Phase 57: Pattern Fill, Compaction, Ordering & N-Detect ---
+        "set_atpg_fill": _make_switches(
+            [
+                ("mode", True, False, False, "enum", ("random", "x", "0", "1", "adjacent"), "X-fill policy."),
+                ("-fill", False, False, False, "enum", ("random", "x", "0", "1", "adjacent"), "X-fill policy."),
+                ("-seed", False, False, False, "int", (), "X-fill PRNG seed."),
+            ]
+        ),
+        "get_atpg_x_fill_seed": _make_switches([]),
+        "set_atpg_power_options": _make_switches(
+            [
+                ("-low_power", False, False, False, "enum", ("on", "off"), "Enable adjacent low-power X-fill."),
+                ("-max_toggle", False, False, False, "float", (), "Target max shift toggle percentage (0..100)."),
+            ]
+        ),
+        "get_atpg_power_options": _make_switches([]),
+        "compress_patterns": _make_switches(
+            [
+                ("-effort", False, False, False, "enum", ("low", "medium", "high"), "Cube-merge search effort."),
+                ("-reverse_sim", False, False, False, "enum", ("on", "off"), "Enable reverse-order fault simulation."),
+                ("-static", False, False, False, "enum", ("on", "off"), "Enable static compatible-cube merging."),
+                ("-dynamic", False, False, False, "enum", ("on", "off"), "Enable dynamic compaction mode."),
+            ]
+        ),
+        "order_patterns": _make_switches(
+            [
+                ("metric", True, False, False, "enum", ("effectiveness", "power", "none"), "Ordering metric."),
+                ("-metric", False, False, False, "enum", ("effectiveness", "power", "none"), "Ordering metric."),
+            ]
+        ),
+        "set_multiple_detection": _make_switches(
+            [
+                ("count", True, False, False, "int", (), "N-detect target count per testable fault (1..64)."),
+                ("-count", False, False, False, "int", (), "N-detect target count per testable fault."),
+                ("-depth", False, False, False, "int", (), "Search diversification depth multiplier."),
+            ]
+        ),
+        "get_multiple_detection": _make_switches([]),
+        "get_atpg_n_detect_depth": _make_switches([]),
+        "get_atpg_compaction_mode": _make_switches([]),
+        "get_atpg_dynamic_compaction": _make_switches([]),
+        "get_atpg_static_compaction": _make_switches([]),
+        "get_atpg_reverse_sim": _make_switches([]),
+        "get_atpg_pattern_order_metric": _make_switches([]),
+        "get_atpg_merge_effort": _make_switches([]),
+        # --- Stage H Phase 58: Testability Statistics & Fault Diagnostics ---
+        "report_statistics": _make_switches(
+            [
+                ("detail_opt", True, False, False, "string", (), "Optional detail selector (e.g. DI)."),
+                ("-Detailed_analysis", False, False, False, "flag", (), "Include granular sub-classes (AU.PC, AU.CC, AU.TC, DI, UC, UO)."),
+                ("-DI", False, False, False, "flag", (), "Separate representative DS from collapsed equivalent DI counts."),
+                ("-Hierarchy", False, False, False, "flag", (), "Include per-instance hierarchical coverage rollup."),
+                ("-Clock_domains", False, False, False, "flag", (), "Include per-clock-domain coverage rollup."),
+                ("-CSV", False, False, False, "flag", (), "Emit statistics in RFC-4180 CSV format."),
+            ]
+        ),
+        "analyze_fault": _make_switches(
+            [
+                ("pin", True, True, False, "string", (), "Target hierarchical pin or gate path to diagnose."),
+                ("-stuck", False, False, False, "string", (), "Target stuck-at polarity (0 or 1)."),
+                ("-transition", False, False, False, "enum", ("rise", "fall", "str", "stf"), "Target transition polarity (rise or fall)."),
+                ("-fault_id", False, False, False, "int", (), "Optional numeric fault_id to disambiguate duplicate pin paths."),
+                ("-abort_limit", False, False, False, "int", (), "Backtrack budget for solver diagnostic probe."),
+                ("-no_cones", False, False, False, "flag", (), "Suppress controllability/observability schematic cones."),
+            ]
+        ),
+        # --- Stage I Phase 64: External Pattern Grading, Verification & Filtering ---
+        "verify_patterns": _make_switches(
+            [
+                ("-ignore_errors", False, False, False, "flag", (), "Return verification report even on mismatch."),
+                ("-no_cache", False, False, False, "flag", (), "Bypass startup verification cache."),
+            ]
+        ),
+        "set_pattern_filtering": _make_switches(
+            [
+                ("range", True, False, False, "string", (), "Optional pattern range (start:end, start-end)."),
+                ("-Range", False, False, False, "string", (), "Pattern range slice (start:end, start-end, start..end)."),
+                ("-Begin", False, False, False, "int", (), "Inclusive starting pattern index."),
+                ("-End", False, False, False, "int", (), "Inclusive ending pattern index."),
+                ("-Sample", False, False, False, "int", (), "Sample every Nth pattern within range."),
+                ("-pattern_sets", False, False, True, "string", (), "Select pattern sets (chain, scan, all)."),
+                ("-pattern_type", False, False, False, "string", (), "Filter by PatternType value."),
+                ("-reset", False, False, False, "flag", (), "Reset prior pattern filters before applying new options."),
+            ]
+        ),
+        "get_pattern_filtering": _make_switches([]),
+        "reset_pattern_filtering": _make_switches([]),
+        # --- Stage J Phase 66: Native Verilog Testbench Runner ---
+        "run_testbench_simulations": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Optional Verilog TB (.v) or .cfg file path."),
+                ("-tb_file", False, False, False, "file", (), "Verilog TB (.v) or .cfg file path."),
+                ("-parallel", False, False, False, "flag", (), "Run auto-emitted parallel testbench."),
+                ("-serial", False, False, False, "flag", (), "Run auto-emitted serial testbench."),
+                ("-both", False, False, False, "flag", (), "Run both parallel and serial testbenches."),
+                ("-plusargs", False, False, False, "string", (), "Simulation plusargs string (+STARTPAT=..., etc.)."),
+                ("-STARTPAT", False, False, False, "int", (), "First pattern_id to simulate."),
+                ("-ENDPAT", False, False, False, "int", (), "Last pattern_id to simulate."),
+                ("-CHAINTEST", False, False, False, "flag", (), "Simulate chain_test patterns only."),
+                ("-SKIP_SETUP", False, False, False, "flag", (), "Skip setup preamble (+SKIP_SETUP=1)."),
+                ("-END_AFTER_SETUP", False, False, False, "flag", (), "Exit right after setup phase (+END_AFTER_SETUP=1)."),
+                ("-CONFIG", False, False, False, "file", (), "Override .cfg manifest (+CONFIG=file)."),
+                ("-clock_monitor", False, False, False, "flag", (), "Enable runtime clock period & OCC monitor."),
+                ("-parallel_monitor", False, False, False, "flag", (), "Enable per-shift internal scan cell monitor."),
+                ("-shift_debug", False, False, False, "flag", (), "Emit per-shift scan vector debug traces."),
+                ("-sdf", False, False, False, "file", (), "Optional IEEE 1497 SDF timing file."),
+                ("-sdf_corner", False, False, False, "enum", ("min", "typ", "max"), "SDF timing corner selector."),
+                ("-vcd", False, False, False, "flag", (), "Enable native IEEE 1364 VCD waveform dump (+define+VCD)."),
+                ("-vcd_path", False, False, False, "file", (), "Optional destination VCD file path."),
+            ]
+        ),
+        "check_testbench_simulations": _make_switches(
+            [
+                ("-report_status", False, False, False, "flag", (), "Report pass/fail summary without raising."),
+                ("-get_status_dictionary", False, False, False, "flag", (), "Return JSON status dictionary."),
+                ("-ignore_errors", False, False, False, "flag", (), "Return failure status without raising SIM-011."),
+            ]
+        ),
+        "set_simulation_options": _make_switches(
+            [
+                ("-default_gate_delay_ps", False, False, False, "int", (), "Default gate propagation delay (ps)."),
+                ("-default_seq_delay_ps", False, False, False, "int", (), "Default sequential clock-to-Q delay (ps)."),
+                ("-max_mismatches", False, False, False, "int", (), "Maximum mismatch count before aborting."),
+                ("-store_simulation_waveforms", False, False, False, "enum", ("on", "off"), "Enable/disable VCD dump."),
+                ("-vcd_path", False, False, False, "file", (), "Destination VCD file path."),
+                ("-plusargs", False, False, False, "string", (), "Default simulation plusargs string."),
+                ("-clock_monitor", False, False, False, "enum", ("on", "off"), "Enable/disable clock period monitor."),
+                ("-parallel_monitor", False, False, False, "enum", ("on", "off"), "Enable/disable parallel shift cell monitor."),
+                ("-shift_debug", False, False, False, "enum", ("on", "off"), "Enable/disable per-shift scan debug tracing."),
+                ("-clock_tolerance_pct", False, False, False, "float", (), "Allowed clock period tolerance percentage (default 1.0)."),
+                ("-clock_monitor_cycles", False, False, False, "int", (), "Cycles monitored per clock (TESSENT_CLOCK_MONITOR_CYCLES)."),
+            ]
+        ),
+        "get_simulation_options": _make_switches([]),
+        "report_simulation_logs": _make_switches([]),
+        # --- Stage J Phase 68: IEEE 1497 SDF Timing Back-Annotation ---
+        "read_sdf": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Path to IEEE 1497 .sdf file."),
+                ("-file", False, False, False, "file", (), "Path to IEEE 1497 .sdf file."),
+                ("-corner", False, False, False, "enum", ("min", "typ", "max"), "Timing corner (min, typ, max)."),
+                ("-disable_timing_checks", False, False, False, "flag", (), "Disable $setup/$hold violation checks."),
+            ]
+        ),
+        "report_sdf": _make_switches([]),
+        "delete_sdf": _make_switches([]),
+        "set_sdf_options": _make_switches(
+            [
+                ("-corner", False, False, False, "enum", ("min", "typ", "max"), "Timing corner selector."),
+                ("-timing_checks", False, False, False, "enum", ("on", "off"), "Enable/disable $setup/$hold checks."),
+                ("-fail_on_violation", False, False, False, "enum", ("on", "off"), "Fail simulation on timing violations."),
+            ]
+        ),
+        "get_sdf_options": _make_switches([]),
+        "report_timing_violations": _make_switches([]),
+        # --- Stage J Phase 69: Native VCD Waveform Generator & Streamer ---
+        "set_vcd_options": _make_switches(
+            [
+                ("-timescale", False, False, False, "string", (), "VCD timescale unit (e.g. 1ps, 10ps, 100ps, 1ns)."),
+                ("-include_ports", False, False, False, "enum", ("on", "off"), "Dump top-level DUT ports."),
+                ("-include_clocks", False, False, False, "enum", ("on", "off"), "Dump clock nets."),
+                ("-include_scan_chains", False, False, False, "enum", ("on", "off"), "Dump hierarchical scan chain cell Q nets."),
+                ("-include_internal_nets", False, False, False, "enum", ("on", "off"), "Dump internal non-port circuit nets."),
+                ("-include_tb_strobes", False, False, False, "enum", ("on", "off"), "Dump testbench compare/phase strobe channels."),
+                ("-signal_filters", False, False, False, "string", (), "Glob filters for VCD signal selection."),
+                ("-start_time_ps", False, False, False, "int", (), "Window start timestamp in ps."),
+                ("-end_time_ps", False, False, False, "int", (), "Window end timestamp in ps."),
+                ("-index_stride", False, False, False, "int", (), "Checkpoint index stride in timestamps."),
+                ("-enable", False, False, False, "enum", ("on", "off"), "Enable/disable VCD dumping."),
+                ("-file", False, False, False, "file", (), "Default VCD destination file path."),
+            ]
+        ),
+        "get_vcd_options": _make_switches([]),
+        "write_vcd": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Destination .vcd file path."),
+                ("-file", False, False, False, "file", (), "Destination .vcd file path."),
+                ("-timescale", False, False, False, "string", (), "VCD timescale unit."),
+                ("-signals", False, False, False, "string", (), "Optional signal filter globs."),
+                ("-start_time_ps", False, False, False, "int", (), "Optional start time (ps)."),
+                ("-end_time_ps", False, False, False, "int", (), "Optional end time (ps)."),
+                ("-include_internal", False, False, False, "flag", (), "Include internal circuit nets."),
+            ]
+        ),
+        "compare_simulation_waveforms": _make_switches(
+            [
+                ("left_vcd", True, False, False, "file", (), "Reference/golden VCD file path."),
+                ("right_vcd", True, False, False, "file", (), "Target/test VCD file path."),
+                ("-left", False, False, False, "file", (), "Reference VCD file path."),
+                ("-right", False, False, False, "file", (), "Target VCD file path."),
+                ("-signals", False, False, False, "string", (), "Optional subset/glob of signals to compare."),
+                ("-start_time_ps", False, False, False, "int", (), "Comparison start time (ps)."),
+                ("-end_time_ps", False, False, False, "int", (), "Comparison end time (ps)."),
+                ("-max_diffs", False, False, False, "int", (), "Maximum differences to collect."),
+                ("-json", False, False, False, "flag", (), "Return comparison report as JSON."),
+            ]
+        ),
+        "load_waveform_vcd": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Path to .vcd file."),
+                ("-file", False, False, False, "file", (), "Path to .vcd file."),
+            ]
+        ),
+        "add_waveform_signals": _make_switches(
+            [
+                ("signals", True, False, False, "string", (), "Signal names or globs to add."),
+                ("-signals", False, False, False, "string", (), "Signal names or globs to add."),
+            ]
+        ),
+        "remove_waveform_signals": _make_switches(
+            [
+                ("signals", True, False, False, "string", (), "Signal names or globs to remove."),
+                ("-signals", False, False, False, "string", (), "Signal names or globs to remove."),
+            ]
+        ),
+        "set_waveform_radix": _make_switches(
+            [
+                ("radix", True, False, False, "enum", ("hex", "bin", "dec", "signed"), "Display radix."),
+                ("-radix", False, False, False, "enum", ("hex", "bin", "dec", "signed"), "Display radix."),
+                ("signal", True, False, False, "string", (), "Optional target signal."),
+                ("-signal", False, False, False, "string", (), "Optional target signal."),
+            ]
+        ),
+        "jump_waveform_time": _make_switches(
+            [
+                ("time_ps", True, False, False, "int", (), "Target timestamp in ps."),
+                ("-time_ps", False, False, False, "int", (), "Target timestamp in ps."),
+                ("-window_ps", False, False, False, "int", (), "Slice window width in ps."),
+                ("-json", False, False, False, "flag", (), "Return window slice as JSON."),
+            ]
+        ),
+        "jump_waveform_mismatch": _make_switches(
+            [
+                ("-pattern_id", False, False, False, "int", (), "Optional failing pattern_id."),
+                ("-window_ps", False, False, False, "int", (), "Slice window width in ps."),
+                ("-json", False, False, False, "flag", (), "Return window slice as JSON."),
+            ]
+        ),
+        "add_waveform_cursor": _make_switches(
+            [
+                ("time_ps", True, False, False, "int", (), "Cursor timestamp in ps."),
+                ("-time_ps", False, False, False, "int", (), "Cursor timestamp in ps."),
+                ("-name", False, False, False, "string", (), "Optional cursor label."),
+            ]
+        ),
+        "clear_waveform_cursors": _make_switches([]),
+        # --- Stage J Phase 70: Simulation Mismatch & Failure Diagnosis Analyzer ---
+        "analyze_simulation_mismatches": _make_switches(
+            [
+                ("-max_cone_depth", False, False, False, "int", (), "Maximum backward cone depth."),
+                ("-cycle_tolerance", False, False, False, "int", (), "Cycle tolerance window."),
+                ("-max_suspects", False, False, False, "int", (), "Maximum ranked suspects."),
+                ("-vcd", False, False, False, "file", (), "Optional VCD dump for state lookup."),
+                ("-json", False, False, False, "flag", (), "Return diagnosis report as JSON."),
+            ]
+        ),
+        "report_mismatch_sources": _make_switches(
+            [
+                ("-max_cone_depth", False, False, False, "int", (), "Maximum backward cone depth."),
+                ("-vcd", False, False, False, "file", (), "Optional VCD dump for state lookup."),
+                ("-json", False, False, False, "flag", (), "Return mismatch sources as JSON."),
+            ]
+        ),
+        "write_failures": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Destination failure log file path."),
+                ("-file", False, False, False, "file", (), "Destination failure log file path."),
+            ]
+        ),
+        "read_failures": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Path to failure log file."),
+                ("-file", False, False, False, "file", (), "Path to failure log file."),
+            ]
+        ),
+        "diagnose_failures": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Optional failure log file path."),
+                ("-file", False, False, False, "file", (), "Optional failure log file path."),
+                ("-max_cone_depth", False, False, False, "int", (), "Maximum backward cone depth."),
+                ("-vcd", False, False, False, "file", (), "Optional VCD dump for state lookup."),
+                ("-json", False, False, False, "flag", (), "Return diagnosis report as JSON."),
+            ]
+        ),
+        "write_diagnosis": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Destination diagnosis report path."),
+                ("-file", False, False, False, "file", (), "Destination diagnosis report path."),
+                ("-format", False, False, False, "enum", ("text", "json"), "Output format (text or json)."),
+            ]
+        ),
+        "display_diagnosis_report": _make_switches(
+            [
+                ("-json", False, False, False, "flag", (), "Return diagnosis report as JSON."),
+            ]
+        ),
+        "set_diagnosis_options": _make_switches(
+            [
+                ("-max_cone_depth", False, False, False, "int", (), "Maximum backward cone trace depth."),
+                ("-cycle_tolerance", False, False, False, "int", (), "Cycle tolerance window."),
+                ("-max_suspects", False, False, False, "int", (), "Maximum ranked suspects."),
+                ("-include_vcd_trace", False, False, False, "enum", ("on", "off"), "Correlate VCD snapshots during analysis."),
+            ]
+        ),
+        "get_diagnosis_options": _make_switches([]),
+        "clear_diagnosis": _make_switches([]),
+        # --- Stage K Phase 71: Modular DFT Plugin SDK & DftSpecification Dispatch ---
+        "create_dft_specification": _make_switches(
+            [
+                ("-design", False, False, False, "string", (), "Target module/design name."),
+                ("-design_id", False, False, False, "string", (), "Target DFT design_id tag."),
+                ("-sections", False, False, False, "string", (), "Optional plugin sections to include."),
+                ("-plugins", False, False, False, "string", (), "Optional plugin IDs to scaffold."),
+                ("-replace", False, False, False, "flag", (), "Replace existing DftSpecification."),
+            ]
+        ),
+        "get_dft_specification": _make_switches(
+            [
+                ("-design", False, False, False, "string", (), "Target module/design name."),
+            ]
+        ),
+        "set_dft_specification_requirements": _make_switches(
+            [
+                ("-design", False, False, False, "string", (), "Target module/design name."),
+                ("-design_id", False, False, False, "string", (), "Target DFT design_id tag."),
+                ("-reuse_existing_scan", False, False, False, "enum", ("on", "off"), "Reuse existing scan chains."),
+                ("-use_default_edt_clock", False, False, False, "enum", ("on", "off"), "Use default EDT clock."),
+                ("-property", False, False, False, "string", (), "Custom property name."),
+                ("-value", False, False, False, "string", (), "Custom property value."),
+            ]
+        ),
+        "validate_dft_specification": _make_switches(
+            [
+                ("-design", False, False, False, "string", (), "Target module/design name."),
+                ("-strict", False, False, False, "flag", (), "Reject unknown sections or properties."),
+                ("-ignore_errors", False, False, False, "flag", (), "Return FAIL instead of raising CONS-004."),
+            ]
+        ),
+        "report_dft_specification": _make_switches(
+            [
+                ("-design", False, False, False, "string", (), "Target module/design name."),
+            ]
+        ),
+        "write_dft_specification": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Destination .dft_spec file path."),
+                ("-file", False, False, False, "file", (), "Destination .dft_spec file path."),
+                ("-design", False, False, False, "string", (), "Target module/design name."),
+                ("-replace", False, False, False, "flag", (), "Overwrite existing file."),
+            ]
+        ),
+        "read_dft_specification": _make_switches(
+            [
+                ("file", True, False, False, "file", (), "Input .dft_spec file path."),
+                ("-file", False, False, False, "file", (), "Input .dft_spec file path."),
+                ("-replace", False, False, False, "flag", (), "Replace existing configuration trees."),
+                ("-validate", False, False, False, "flag", (), "Validate loaded specification immediately."),
+                ("-strict", False, False, False, "flag", (), "Strict validation mode."),
+            ]
+        ),
+        "delete_dft_specification": _make_switches(
+            [
+                ("-design", False, False, False, "string", (), "Target module/design name."),
+            ]
+        ),
+        "process_dft_specification": _make_switches(
+            [
+                ("-design", False, False, False, "string", (), "Target module/design name."),
+                ("-sections", False, False, False, "string", (), "Optional subset of sections to process."),
+                ("-plugins", False, False, False, "string", (), "Optional subset of plugin IDs to process."),
+                ("-strict", False, False, False, "flag", (), "Fail on unknown sections without registered plugin."),
+                ("-no_replace", False, False, False, "flag", (), "Disallow overwriting existing TSDB instruments."),
+                ("-json", False, False, False, "flag", (), "Return DftSpecificationReport as JSON."),
             ]
         ),
     }
@@ -1863,6 +2690,16 @@ class CommandDispatcher:
         self.upf = UpfManager()
         self.scandef = ScanDefManager()
         self.paramfile = ParameterFileManager()
+        self.patterns_spec = PatternsSpecManager()
+        self.pattern_filter: Any = None
+        self.pattern_verify_cache: dict[str, str] = {}
+        self.last_tb_path: Any = None
+        self.last_simulation_result: Any = None
+        self.simulation_logs: list[str] = []
+        self.sdf_document: Any = None
+        self.waveform_state: Any = None
+        self.loaded_failures: Any = None
+        self.last_diagnosis_report: Any = None
         self.flattener = DesignFlattener(cell_registry=self.cell_registry)
         self.last_flattening_result: FlatteningResult | None = None
         self.learning_engine = StaticLearningEngine()
@@ -1892,6 +2729,9 @@ class CommandDispatcher:
         self.bidi_tristate_analyzer = BidiTristateAnalyzer()
         self.scan_planner = ScanChainPlanner()
         self.scan_inserter = ScanInserter()
+        self.fault_manager = FaultManager()
+        self.fault_simulator = BitParallelFaultSimulator()
+        self.atpg_engine = AtpgEngine()
         self.last_loop_report: LoopAnalysisReport | None = None
         self.last_test_logic_result: TestabilityFixResult | None = None
         self.last_scan_plan: ScanPlanReport | None = None
@@ -1910,6 +2750,7 @@ class CommandDispatcher:
         self.last_trace_result: ScanTraceResult | None = None
         self.input_constraints: dict[str, str] = {}
         self.cell_constraints: dict[str, str] = {}
+        self.atpg_constraints: list[AtpgConstraintSpec] = []
         self.tied_signals: dict[str, str] = {}
         self.attributes = AttributeRegistry()
         self.collections = CollectionManager(
@@ -1929,9 +2770,15 @@ class CommandDispatcher:
         self.tcl.unknown_handler = self.dispatch_argv
 
         self._supplemental_switches = _default_supplemental_switches()
+        self._dynamic_specs: dict[str, CommandSpec] = {}
         self._handlers: dict[str, CommandHandler] = {}
+        self.plugin_registry = DftPluginRegistry()
+        self.last_dft_spec_report: Any = None
         self._user_aliases: dict[str, list[str]] = {}
         self._register_builtin_handlers()
+        register_builtin_dft_plugins(self)
+        self.visualizer_bridge = VisualizerBridge(self)
+        register_visualizer_commands(self)
         self.tcl.register_command("get_dft_signal", self._tcl_get_dft_signal)
         self.tcl.register_command("quit", self._tcl_quit)
 
@@ -1970,6 +2817,10 @@ class CommandDispatcher:
         if switches is not None:
             self._supplemental_switches[canon] = tuple(switches)
 
+    def register_plugin(self, plugin: DftPlugin, *, replace: bool = False) -> DftPlugin:
+        """Dynamically attach a ``DftPlugin`` (commands, DRCs, schemas, TSDB dispatch)."""
+        return register_plugin_on_dispatcher(self, plugin, replace=replace)
+
     # ------------------------------------------------------------------
     # Resolution, Switch Parsing & Dispatch
     # ------------------------------------------------------------------
@@ -1977,7 +2828,43 @@ class CommandDispatcher:
     def resolve_and_validate(self, command_token: str) -> CommandSpec:
         """Resolve exact/abbreviated command token and enforce active context/mode."""
         allow_prefix = self.tcl.options.minimum_command_typing
-        spec = self.commands_kb.resolve_command(command_token, allow_prefix=allow_prefix)
+        low_tok = command_token.lower()
+        if low_tok in self._dynamic_specs:
+            spec = self._dynamic_specs[low_tok]
+        elif low_tok == "reset_pattern_filtering" or (
+            allow_prefix
+            and "reset_pattern_filtering".startswith(low_tok)
+            and low_tok.startswith("reset_pattern_")
+        ):
+            spec = CommandSpec(
+                name="reset_pattern_filtering",
+                chapter="Ch.5",
+                category="patterns",
+                min_prefix="reset_pattern_f",
+                aliases=(),
+                contexts=("patterns -scan", "patterns"),
+                modes=("setup", "analysis", "insertion"),
+                summary="Clears active pattern filtering criteria.",
+                usage="reset_pattern_filtering",
+                switches=(),
+            )
+        else:
+            try:
+                spec = self.commands_kb.resolve_command(command_token, allow_prefix=allow_prefix)
+            except TessentCommandError as exc:
+                if allow_prefix and self._dynamic_specs:
+                    matches = [s for n, s in self._dynamic_specs.items() if n.startswith(low_tok)]
+                    if len(matches) == 1:
+                        spec = matches[0]
+                    elif len(matches) > 1:
+                        raise TessentCommandError(
+                            f"Ambiguous plugin command prefix '{command_token}': matches {', '.join(m.name for m in matches)}.",
+                            code="CMD-002",
+                        ) from exc
+                    else:
+                        raise
+                else:
+                    raise
         if not self.session.context.matches_allowed(spec.contexts):
             raise TessentContextError(
                 f"Command '{spec.name}' is not allowed in context '{self.session.context.context_string}'.",
@@ -2140,7 +3027,10 @@ class CommandDispatcher:
         handler = self._handlers.get(spec.name.lower())
         if handler is not None:
             res = handler(parsed)
-            return "" if res is None else str(res)
+            res_str = "" if res is None else str(res)
+            if spec.name.lower() not in ("get_visualizer_status", "get_visualizer_preferences", "get_visualizer_selection", "list_visualizer_windows", "open_visualizer", "close_visualizer", "open_visualizer_window", "close_visualizer_window", "set_visualizer_preferences", "select_visualizer_objects", "clear_visualizer_selection", "defer_schematic_updates", "refresh_visualizer", "set_gate_level"):
+                self.visualizer_bridge.notify_command_executed(spec.name, argv, res_str)
+            return res_str
 
         if self.strict_unimplemented:
             raise TessentCommandError(
@@ -2576,12 +3466,8 @@ class CommandDispatcher:
         self._handlers["get_atpg_timing_options"] = lambda p: str(
             self.procfile.document.options.get("atpg_timing_mode", "standard")
         )
-        self._handlers["set_external_capture_options"] = lambda p: self._h_set_proc_option(
-            "external_capture_mode", p.get("-mode")
-        )
-        self._handlers["get_external_capture_options"] = lambda p: str(
-            self.procfile.document.options.get("external_capture_mode", "auto")
-        )
+        self._handlers["set_external_capture_options"] = self._h_set_external_capture_options
+        self._handlers["get_external_capture_options"] = self._h_get_external_capture_options
         self._handlers["get_atpg_launch_capture_ratio"] = lambda p: str(
             self.procfile.document.options.get("launch_capture_ratio", 1)
         )
@@ -2635,6 +3521,12 @@ class CommandDispatcher:
         self._handlers["report_parameter_file"] = lambda p: self.paramfile.format_report(p.get("pattern"))
         self._handlers["report_parameters"] = lambda p: self.paramfile.format_report(p.get("pattern"))
         self._handlers["write_patterns"] = self._h_write_patterns
+        self._handlers["read_patterns"] = self._h_read_patterns
+        self._handlers["create_patterns_specification"] = self._h_create_patterns_specification
+        self._handlers["process_patterns_specification"] = self._h_process_patterns_specification
+        self._handlers["report_patterns_specification"] = self._h_report_patterns_specification
+        self._handlers["check_patterns_specification"] = self._h_check_patterns_specification
+        self._handlers["delete_patterns_specification"] = self._h_delete_patterns_specification
 
         # Stage F Phase 35: Design Flattener
         self._handlers["create_flat_model"] = self._h_create_flat_model
@@ -2796,7 +3688,153 @@ class CommandDispatcher:
         self._handlers["get_lockup_options"] = self._h_get_lockup_options
         self._handlers["set_si_pipelining"] = self._h_set_si_pipelining
         self._handlers["get_si_pipelining"] = self._h_get_si_pipelining
+        self._handlers["set_multibit_scan_options"] = self._h_set_multibit_scan_options
+        self._handlers["get_multibit_scan_options"] = self._h_get_multibit_scan_options
         self._handlers["report_scan_volume"] = self._h_report_scan_volume
+        self._handlers["write_atpg_setup"] = self._h_write_atpg_setup
+        self._handlers["write_scan_setup"] = self._h_write_scan_setup
+
+        # Stage H Phase 51: Fault List Generator, Collapsing & I/O
+        self._handlers["set_fault_type"] = self._h_set_fault_type
+        self._handlers["get_fault_type"] = self._h_get_fault_type
+        self._handlers["set_fault_mode"] = self._h_set_fault_mode
+        self._handlers["get_fault_mode"] = self._h_get_fault_mode
+        self._handlers["add_nofaults"] = self._h_add_nofaults
+        self._handlers["delete_nofaults"] = self._h_delete_nofaults
+        self._handlers["report_nofaults"] = self._h_report_nofaults
+        self._handlers["set_fault_sampling"] = self._h_set_fault_sampling
+        self._handlers["get_fault_sampling"] = self._h_get_fault_sampling
+        self._handlers["create_faults"] = self._h_create_faults
+        self._handlers["delete_faults"] = self._h_delete_faults
+        self._handlers["read_faults"] = self._h_read_faults
+        self._handlers["write_faults"] = self._h_write_faults
+        self._handlers["set_fault_status"] = self._h_set_fault_status
+        self._handlers["report_fault_classes"] = self._h_report_fault_classes
+        self._handlers["compare_fault_lists"] = self._h_compare_fault_lists
+        self._handlers["report_faults"] = self._h_report_faults
+        self._handlers["get_faults"] = self._h_get_faults
+
+        # Stage H Phase 52: 64-Bit Bit-Parallel Fault Simulator
+        self._handlers["set_possible_credit"] = self._h_set_possible_credit
+        self._handlers["get_possible_credit"] = self._h_get_possible_credit
+        self._handlers["simulate_patterns"] = self._h_simulate_patterns
+
+        # Stage H Phase 53: Chain Test & Random Pattern ATPG
+        self._handlers["set_chain_test"] = self._h_set_chain_test
+        self._handlers["get_chain_test"] = self._h_get_chain_test
+        self._handlers["set_random_patterns"] = self._h_set_random_patterns
+        self._handlers["get_random_patterns"] = self._h_get_random_patterns
+        self._handlers["set_contention_handling"] = self._h_set_contention_handling
+        self._handlers["get_contention_handling"] = self._h_get_contention_handling
+        self._handlers["create_patterns"] = self._h_create_patterns
+        self._handlers["report_patterns"] = self._h_report_patterns
+        self._handlers["delete_patterns"] = self._h_delete_patterns
+
+        # Stage H Phase 54: Deterministic PODEM / FAN ATPG
+        self._handlers["set_abort_limit"] = self._h_set_abort_limit
+        self._handlers["get_abort_limit"] = self._h_get_abort_limit
+        self._handlers["set_atpg_limits"] = self._h_set_atpg_limits
+        self._handlers["get_atpg_limits"] = self._h_get_atpg_limits
+        self._handlers["add_atpg_constraints"] = self._h_add_atpg_constraints
+        self._handlers["delete_atpg_constraints"] = self._h_delete_atpg_constraints
+        self._handlers["report_atpg_constraints"] = self._h_report_atpg_constraints
+        self._handlers["identify_redundant_faults"] = self._h_identify_redundant_faults
+        self._handlers["report_aborted_faults"] = self._h_report_aborted_faults
+
+        # Stage H Phase 55: Sequential Time-Frame ATPG
+        self._handlers["set_pattern_type"] = self._h_set_pattern_type
+        self._handlers["get_pattern_type"] = self._h_get_pattern_type
+        self._handlers["get_atpg_sequential_depth"] = self._h_get_atpg_sequential_depth
+        self._handlers["get_atpg_ram_depth"] = self._h_get_atpg_ram_depth
+        self._handlers["set_ram_sequential_options"] = self._h_set_ram_sequential_options
+        self._handlers["get_ram_sequential_options"] = self._h_get_ram_sequential_options
+
+        # Stage H Phase 56: Transition Delay ATPG (LOC & LOS) & SDC Masking
+        self._handlers["set_skewed_load"] = self._h_set_skewed_load
+        self._handlers["get_skewed_load"] = self._h_get_skewed_load
+        self._handlers["set_transition_holdpi"] = self._h_set_transition_holdpi
+        self._handlers["get_transition_holdpi"] = self._h_get_transition_holdpi
+        self._handlers["get_atpg_transition_mode"] = self._h_get_atpg_transition_mode
+        self._handlers["get_atpg_launch_capture_ratio"] = self._h_get_atpg_launch_capture_ratio
+
+        # Stage H Phase 57: Pattern Fill, Compaction, Ordering & N-Detect
+        self._handlers["set_atpg_fill"] = self._h_set_atpg_fill
+        self._handlers["get_atpg_x_fill_seed"] = self._h_get_atpg_x_fill_seed
+        self._handlers["set_atpg_power_options"] = self._h_set_atpg_power_options
+        self._handlers["get_atpg_power_options"] = self._h_get_atpg_power_options
+        self._handlers["compress_patterns"] = self._h_compress_patterns
+        self._handlers["order_patterns"] = self._h_order_patterns
+        self._handlers["set_multiple_detection"] = self._h_set_multiple_detection
+        self._handlers["get_multiple_detection"] = self._h_get_multiple_detection
+        self._handlers["get_atpg_n_detect_depth"] = self._h_get_atpg_n_detect_depth
+        self._handlers["get_atpg_compaction_mode"] = self._h_get_atpg_compaction_mode
+        self._handlers["get_atpg_dynamic_compaction"] = self._h_get_atpg_dynamic_compaction
+        self._handlers["get_atpg_static_compaction"] = self._h_get_atpg_static_compaction
+        self._handlers["get_atpg_reverse_sim"] = self._h_get_atpg_reverse_sim
+        self._handlers["get_atpg_pattern_order_metric"] = self._h_get_atpg_pattern_order_metric
+        self._handlers["get_atpg_merge_effort"] = self._h_get_atpg_merge_effort
+
+        # Stage H Phase 58: Testability Statistics & Fault Diagnostics
+        self._handlers["report_statistics"] = self._h_report_statistics
+        self._handlers["analyze_fault"] = self._h_analyze_fault
+
+        # Stage I Phase 64: External Pattern Grading, Verification & Filtering
+        self._handlers["verify_patterns"] = self._h_verify_patterns
+        self._handlers["set_pattern_filtering"] = self._h_set_pattern_filtering
+        self._handlers["get_pattern_filtering"] = self._h_get_pattern_filtering
+        self._handlers["reset_pattern_filtering"] = self._h_reset_pattern_filtering
+
+        # Stage J Phase 66: Native Verilog Testbench Runner
+        self._handlers["run_testbench_simulations"] = self._h_run_testbench_simulations
+        self._handlers["check_testbench_simulations"] = self._h_check_testbench_simulations
+        self._handlers["set_simulation_options"] = self._h_set_simulation_options
+        self._handlers["get_simulation_options"] = self._h_get_simulation_options
+        self._handlers["report_simulation_logs"] = self._h_report_simulation_logs
+
+        # Stage J Phase 68: IEEE 1497 SDF Timing Back-Annotation
+        self._handlers["read_sdf"] = self._h_read_sdf
+        self._handlers["report_sdf"] = self._h_report_sdf
+        self._handlers["delete_sdf"] = self._h_delete_sdf
+        self._handlers["set_sdf_options"] = self._h_set_sdf_options
+        self._handlers["get_sdf_options"] = self._h_get_sdf_options
+        self._handlers["report_timing_violations"] = self._h_report_timing_violations
+
+        # Stage J Phase 69: Native VCD Waveform Generator & Streamer
+        self._handlers["set_vcd_options"] = self._h_set_vcd_options
+        self._handlers["get_vcd_options"] = self._h_get_vcd_options
+        self._handlers["write_vcd"] = self._h_write_vcd
+        self._handlers["compare_simulation_waveforms"] = self._h_compare_simulation_waveforms
+        self._handlers["load_waveform_vcd"] = self._h_load_waveform_vcd
+        self._handlers["add_waveform_signals"] = self._h_add_waveform_signals
+        self._handlers["remove_waveform_signals"] = self._h_remove_waveform_signals
+        self._handlers["set_waveform_radix"] = self._h_set_waveform_radix
+        self._handlers["jump_waveform_time"] = self._h_jump_waveform_time
+        self._handlers["jump_waveform_mismatch"] = self._h_jump_waveform_mismatch
+        self._handlers["add_waveform_cursor"] = self._h_add_waveform_cursor
+        self._handlers["clear_waveform_cursors"] = self._h_clear_waveform_cursors
+
+        # Stage J Phase 70: Simulation Mismatch & Failure Diagnosis Analyzer
+        self._handlers["analyze_simulation_mismatches"] = self._h_analyze_simulation_mismatches
+        self._handlers["report_mismatch_sources"] = self._h_report_mismatch_sources
+        self._handlers["write_failures"] = self._h_write_failures
+        self._handlers["read_failures"] = self._h_read_failures
+        self._handlers["diagnose_failures"] = self._h_diagnose_failures
+        self._handlers["write_diagnosis"] = self._h_write_diagnosis
+        self._handlers["display_diagnosis_report"] = self._h_display_diagnosis_report
+        self._handlers["set_diagnosis_options"] = self._h_set_diagnosis_options
+        self._handlers["get_diagnosis_options"] = self._h_get_diagnosis_options
+        self._handlers["clear_diagnosis"] = self._h_clear_diagnosis
+
+        # Stage K Phase 71: Modular DFT Plugin SDK & DftSpecification Dispatch
+        self._handlers["create_dft_specification"] = self._h_create_dft_specification
+        self._handlers["get_dft_specification"] = self._h_get_dft_specification
+        self._handlers["set_dft_specification_requirements"] = self._h_set_dft_specification_requirements
+        self._handlers["validate_dft_specification"] = self._h_validate_dft_specification
+        self._handlers["report_dft_specification"] = self._h_report_dft_specification
+        self._handlers["write_dft_specification"] = self._h_write_dft_specification
+        self._handlers["read_dft_specification"] = self._h_read_dft_specification
+        self._handlers["delete_dft_specification"] = self._h_delete_dft_specification
+        self._handlers["process_dft_specification"] = self._h_process_dft_specification
 
     # --- Shell / Context Handlers ---
 
@@ -2809,6 +3847,7 @@ class CommandDispatcher:
             "-test_points",
             "-ijtag",
             "-boundary_scan",
+            "-bscan",
             "-memory_bist",
             "-logic_bist",
             "-scan_retargeting",
@@ -2822,6 +3861,7 @@ class CommandDispatcher:
             sub_context=sub_ctx,
             rtl=parsed.flag("-rtl"),
             no_rtl=parsed.flag("-no_rtl"),
+            force=parsed.flag("-force"),
         )
         return ctx.full_display
 
@@ -3903,6 +4943,8 @@ class CommandDispatcher:
         res = self.flattener.flatten(self.session.design, options=opts)
         self.last_flattening_result = res
         self.session.flat_model = res.flat_model
+        if self.session.design is not None and self.session.scan_modes:
+            bind_edt_chain_gate_ids(res.flat_model, self.session.design, self.session.scan_modes)
         if self.session.design is not None:
             self.session.design.attributes["_flattening_diagnostics"] = list(res.diagnostics)
         if self.sdc.document.false_paths or self.sdc.document.multicycle_paths:
@@ -4191,6 +5233,38 @@ class CommandDispatcher:
             return "PASS"
         return "\n".join(diags)
 
+    def _h_set_external_capture_options(self, parsed: ParsedCommandArgs) -> str:
+        mode = parsed.get("-mode")
+        pll_cycles = parsed.get("-pll_cycles")
+        fcm = parsed.get("-fast_capture_mode")
+        if mode is not None:
+            self.procfile.document.options["external_capture_mode"] = str(mode)
+        if pll_cycles is not None:
+            cycs = int(pll_cycles)
+            if cycs < 1:
+                raise ConstraintError("pll_cycles must be >= 1.", code="CONS-004")
+            self.procfile.document.options["pll_cycles"] = cycs
+            self.procfile.document.options["occ_capture_cycles"] = cycs
+        if fcm is not None:
+            self.procfile.document.options["fast_capture_mode"] = str(fcm).lower() == "on"
+        eff_mode = self.procfile.document.options.get("external_capture_mode", "auto")
+        eff_cycs = self.procfile.document.options.get("pll_cycles", 2)
+        eff_fcm = self.procfile.document.options.get("fast_capture_mode", False)
+        return (
+            f"// Note: set_external_capture_options: mode={eff_mode}, "
+            f"pll_cycles={eff_cycs}, fast_capture_mode={'on' if eff_fcm else 'off'}."
+        )
+
+    def _h_get_external_capture_options(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        eff_mode = self.procfile.document.options.get("external_capture_mode", "auto")
+        eff_cycs = self.procfile.document.options.get("pll_cycles", 2)
+        eff_fcm = self.procfile.document.options.get("fast_capture_mode", False)
+        return (
+            f"mode {eff_mode} pll_cycles {eff_cycs} "
+            f"fast_capture_mode {'on' if eff_fcm else 'off'}"
+        )
+
     def _h_import_scan_mode(self, parsed: ParsedCommandArgs) -> str:
         core = self._resolve_target_tcd(parsed.get("-core"))
         bundle = import_scan_mode_from_tcd(
@@ -4199,16 +5273,36 @@ class CommandDispatcher:
             prefix=parsed.get("-prefix", ""),
         )
         self.session.scan_modes.update(bundle.scan_modes)
+        fcm_arg = parsed.get("-fast_capture_mode")
+        fast_cap = (
+            str(fcm_arg).lower() == "on"
+            if fcm_arg is not None
+            else (core.module_type == "occ")
+        )
+        self.procfile.document.options["fast_capture_mode"] = fast_cap
+        if fast_cap or core.module_type == "occ":
+            if not hasattr(self, "simulation_options"):
+                from agent_mama.sim import SimulationOptions
+
+                self.simulation_options = SimulationOptions()
+            for cname, cmeta in bundle.clocks.items():
+                per_ps = int(round(float(cmeta.get("period", 10.0)) * 1000.0))
+                self.simulation_options.monitors.occ_clock_periods_ps[cname] = per_ps
         if self.session.design is not None:
             clks = self.session.design.attributes.setdefault("clocks", {})
-            clks.update(bundle.clocks)
+            for cname, cmeta in bundle.clocks.items():
+                c_entry = dict(cmeta)
+                if core.module_type == "occ" or fast_cap:
+                    c_entry["is_occ"] = True
+                clks[cname] = c_entry
             dsigs = self.session.design.attributes.setdefault("dft_signals", {})
             dsigs.update(bundle.dft_signals)
             self.session.design.attributes["tcd_procedures"] = dict(bundle.procedures)
         self.collections.clear()
         self.session.transcript.log_note(
             f"import_scan_mode: configured {len(bundle.scan_modes)} mode(s), "
-            f"{bundle.scan_chains_count} chain(s), {len(bundle.clocks)} clock(s)."
+            f"{bundle.scan_chains_count} chain(s), {len(bundle.clocks)} clock(s) "
+            f"(fast_capture_mode={'on' if fast_cap else 'off'})."
         )
         return format_tcl_list(sorted(bundle.scan_modes.keys()))
 
@@ -4278,13 +5372,29 @@ class CommandDispatcher:
     def _h_report_scan_modes(self, parsed: ParsedCommandArgs) -> str:
         pat = parsed.get("pattern")
         if not self.session.scan_modes:
+            if self.last_scan_plan and self.last_scan_plan.mode_plans:
+                lines = []
+                for k, mp in sorted(self.last_scan_plan.mode_plans.items()):
+                    if pat and pat not in k:
+                        continue
+                    cnames = ",".join(c.name for c in mp.chains) or "<none>"
+                    tot_len = sum(c.length for c in mp.chains)
+                    lines.append(
+                        f"ScanMode {k}: internal={mp.is_internal} families=default "
+                        f"chains={len(mp.chains)} bits={tot_len} chain_names=[{cnames}] enable={{}}"
+                    )
+                return "\n".join(lines) if lines else "// No matching scan modes."
             return "// No explicit scan modes declared (default internal mode active)."
-        lines = [
-            f"ScanMode {k}: internal={v.is_internal} families={','.join(v.chain_families)} "
-            f"chains={len(v.chains)} enable={v.mode_enable or '{}'}"
-            for k, v in sorted(self.session.scan_modes.items())
-            if not pat or pat in k
-        ]
+        lines = []
+        for k, v in sorted(self.session.scan_modes.items()):
+            if pat and pat not in k:
+                continue
+            cnames = ",".join(c.name for c in v.chains) or "<none>"
+            tot_len = sum(max(c.length, len(c.element_gate_ids)) for c in v.chains)
+            lines.append(
+                f"ScanMode {k}: internal={v.is_internal} families={','.join(v.chain_families)} "
+                f"chains={len(v.chains)} bits={tot_len} chain_names=[{cnames}] enable={v.mode_enable or '{}'}"
+            )
         return "\n".join(lines) if lines else "// No matching scan modes."
 
     # --- Phase 31: Test Procedure (.testproc) & Timing Handlers ---
@@ -4389,6 +5499,7 @@ class CommandDispatcher:
             body_text=parsed.get("-body"),
             replace=True,
         )
+        self.atpg_engine.options.transition.capture_procedure = proc.name
         return proc.name
 
     def _h_delete_procedures(self, parsed: ParsedCommandArgs) -> str:
@@ -4546,22 +5657,51 @@ class CommandDispatcher:
                     applied.append(f"{tgt}={ca.value}")
         return format_tcl_list(applied)
 
+    def _expand_sdc_spec_tokens(self, raw: Any) -> tuple[str, ...]:
+        if raw is None:
+            return ()
+        items = raw if isinstance(raw, (list, tuple)) else [raw]
+        out: list[str] = []
+        for it in items:
+            s = str(it).strip()
+            if s.startswith("_col_"):
+                try:
+                    col = self.collections.registry.get(s)
+                    for obj in col.objects:
+                        fn = getattr(obj, "full_name", None) or getattr(obj, "name", None)
+                        if fn:
+                            out.append(str(fn))
+                    continue
+                except Exception:
+                    pass
+            if s:
+                out.append(s)
+        return tuple(out)
+
     def _h_add_false_paths(self, parsed: ParsedCommandArgs) -> str:
+        from_sp = self._expand_sdc_spec_tokens(parsed.get("-from"))
+        to_sp = self._expand_sdc_spec_tokens(parsed.get("-to"))
+        thru_raw = parsed.options.get("-through") or ()
+        thru_sp = [self._expand_sdc_spec_tokens(stage) for stage in thru_raw]
         exc = self.sdc.add_false_path(
-            from_specs=parsed.get("-from") or (),
-            through_specs=parsed.options.get("-through") or (),
-            to_specs=parsed.get("-to") or (),
+            from_specs=from_sp,
+            through_specs=thru_sp,
+            to_specs=to_sp,
         )
         if self.session.flat_model is not None:
             self.sdc.map_to_flat_model(self.session.flat_model)
         return exc.exception_id
 
     def _h_add_multicycle_paths(self, parsed: ParsedCommandArgs) -> str:
+        from_sp = self._expand_sdc_spec_tokens(parsed.get("-from"))
+        to_sp = self._expand_sdc_spec_tokens(parsed.get("-to"))
+        thru_raw = parsed.options.get("-through") or ()
+        thru_sp = [self._expand_sdc_spec_tokens(stage) for stage in thru_raw]
         exc = self.sdc.add_multicycle_path(
             int(parsed.get("cycles", 2)),
-            from_specs=parsed.get("-from") or (),
-            through_specs=parsed.options.get("-through") or (),
-            to_specs=parsed.get("-to") or (),
+            from_specs=from_sp,
+            through_specs=thru_sp,
+            to_specs=to_sp,
             setup=True if ("-setup" in parsed.options or not parsed.flag("-hold")) else False,
             hold=parsed.flag("-hold"),
         )
@@ -4726,23 +5866,25 @@ class CommandDispatcher:
         return format_tcl_list(sorted(doc.values.keys()))
 
     def _h_write_patterns(self, parsed: ParsedCommandArgs) -> str:
-        fmt = "verilog"
-        if parsed.flag("-stil"):
-            fmt = "stil"
-        elif parsed.flag("-wgl"):
-            fmt = "wgl"
-        elif parsed.flag("-ascii"):
-            fmt = "ascii"
-        unused = parsed.options.get("-exclude_unused") or ()
-        return self.paramfile.write_patterns(
-            self.session.pattern_set,
-            path=parsed.get("file"),
-            fmt=fmt,
-            design=self.session.design,
-            serial=parsed.flag("-serial"),
-            unused_signals=unused,
-            replace=parsed.flag("-replace"),
-        )
+        return execute_write_patterns(self, parsed)
+
+    def _h_read_patterns(self, parsed: ParsedCommandArgs) -> str:
+        return execute_read_patterns(self, parsed)
+
+    def _h_create_patterns_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_create_patterns_specification(self, parsed)
+
+    def _h_process_patterns_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_process_patterns_specification(self, parsed)
+
+    def _h_report_patterns_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_report_patterns_specification(self, parsed)
+
+    def _h_check_patterns_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_check_patterns_specification(self, parsed)
+
+    def _h_delete_patterns_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_delete_patterns_specification(self, parsed)
 
     # --- Stage F Phase 36: Static Learning & Constraint Handlers ---
 
@@ -4766,6 +5908,7 @@ class CommandDispatcher:
         elif parsed.flag("-C1"):
             val = "1"
         self.input_constraints[pin] = val
+        self.last_learning_result = None
         return f"{pin}=CT{val}"
 
     def _h_delete_input_constraints(self, parsed: ParsedCommandArgs) -> str:
@@ -4774,10 +5917,12 @@ class CommandDispatcher:
             self.input_constraints.clear()
         else:
             self.input_constraints.pop(pin, None)
+        self.last_learning_result = None
         return ""
     def _h_add_cell_constraints(self, parsed: ParsedCommandArgs) -> str:
         cell_pin, val = self._parse_constraint_pair(parsed.get("arg1"), parsed.get("arg2"), "0")
         self.cell_constraints[cell_pin] = val
+        self.last_learning_result = None
         return f"{cell_pin}={val}"
 
     def _h_delete_cell_constraints(self, parsed: ParsedCommandArgs) -> str:
@@ -4786,10 +5931,12 @@ class CommandDispatcher:
             self.cell_constraints.clear()
         else:
             self.cell_constraints.pop(pin, None)
+        self.last_learning_result = None
         return ""
     def _h_add_tied_signals(self, parsed: ParsedCommandArgs) -> str:
         pin, val = self._parse_constraint_pair(parsed.get("arg1"), parsed.get("arg2"), "0")
         self.tied_signals[pin] = val
+        self.last_learning_result = None
         return f"{pin}={val}"
 
     def _h_delete_tied_signals(self, parsed: ParsedCommandArgs) -> str:
@@ -4798,6 +5945,7 @@ class CommandDispatcher:
             self.tied_signals.clear()
         else:
             self.tied_signals.pop(pin, None)
+        self.last_learning_result = None
         return ""
     def _h_set_static_learning(self, parsed: ParsedCommandArgs) -> str:
         mode = parsed.get("mode")
@@ -5022,21 +6170,40 @@ class CommandDispatcher:
 
     def _h_report_scan_chains(self, parsed: ParsedCommandArgs) -> str:
         target = parsed.get("chain_name")
+        mode_filter = parsed.get("-mode")
+        verbose = parsed.flag("-verbose")
+        mode_by_chain = {
+            c.name: mname
+            for mname, m in self.session.scan_modes.items()
+            for c in m.chains
+        }
         has_explicit = any(m.chains for m in self.session.scan_modes.values())
         if not has_explicit and self.last_scan_plan is not None:
-            return self.last_scan_plan.format_chains_report(target, verbose=parsed.flag("-verbose"))
+            return self.last_scan_plan.format_chains_report(target, verbose=verbose)
         res = self._run_scan_trace()
         if res.chain_reports:
-            return res.format_chains_report(target)
+            if mode_filter:
+                filtered_reports = {
+                    cn: cr for cn, cr in res.chain_reports.items() if mode_by_chain.get(cn) == mode_filter
+                }
+                orig_reports = res.chain_reports
+                try:
+                    res.chain_reports = filtered_reports
+                    return res.format_chains_report(target, verbose=verbose, mode_by_chain=mode_by_chain)
+                finally:
+                    res.chain_reports = orig_reports
+            return res.format_chains_report(target, verbose=verbose, mode_by_chain=mode_by_chain)
         if self.last_scan_plan is not None:
-            return self.last_scan_plan.format_chains_report(target, verbose=parsed.flag("-verbose"))
+            return self.last_scan_plan.format_chains_report(target, verbose=verbose)
         rows: list[str] = []
-        for mode in self.session.scan_modes.values():
+        for mode_name, mode in self.session.scan_modes.items():
+            if mode_filter and mode_name != mode_filter:
+                continue
             for ch in sorted(mode.chains, key=lambda c: c.name):
                 if target and ch.name != target:
                     continue
                 rows.append(
-                    f"Chain {ch.name}: SI={ch.scan_in} SO={ch.scan_out} SE={ch.scan_enable or '<none>'}"
+                    f"Chain {ch.name} mode={mode_name}: SI={ch.scan_in} SO={ch.scan_out} SE={ch.scan_enable or '<none>'}"
                 )
         return "\n".join(rows) if rows else "// No scan chains defined."
 
@@ -5148,7 +6315,33 @@ class CommandDispatcher:
                 f"verify_scan_chains failed with {len(fatal)} trace DRC error(s):\n{detail}",
                 code="DRC-T",
             )
-        return res.format_chains_report(parsed.get("chain_name"))
+        report = res.format_chains_report(parsed.get("chain_name"))
+        if parsed.flag("-simulate_shift"):
+            target_ch = parsed.get("chain_name")
+            names = [target_ch] if target_ch else sorted(res.chain_reports.keys())
+            sim_lines: list[str] = []
+            for cname in names:
+                sres = simulate_serial_shift(
+                    self.session.design,
+                    self.session.flat_model,
+                    cell_registry=self.cell_registry,
+                    scan_modes=self.session.scan_modes,
+                    chain_name=cname,
+                    tied_signals=self.tied_signals,
+                )
+                sim_lines.append(
+                    f"// Shift Sim {cname}: passed={sres.passed} latency={sres.latency_cycles} "
+                    f"lockups={sres.lockup_count} races={len(sres.hold_races)}"
+                )
+                if not sres.passed and not parsed.flag("-ignore_errors"):
+                    msg = sres.hold_races[0].message if sres.hold_races else f"expected={sres.input_vector} got={sres.shifted_out}"
+                    raise DrcViolationError(
+                        f"verify_scan_chains -simulate_shift failed on '{cname}': {msg}",
+                        code="DRC-T",
+                    )
+            if sim_lines:
+                report = f"{report}\n" + "\n".join(sim_lines)
+        return report
 
     def _h_report_shadow_cells(self, parsed: ParsedCommandArgs) -> str:
         res = self._run_scan_trace()
@@ -5427,6 +6620,22 @@ class CommandDispatcher:
 
     def _h_report_scan_elements(self, parsed: ParsedCommandArgs) -> str:
         rep = self._run_scannability_classification()
+        has_explicit = any(m.chains for m in self.session.scan_modes.values())
+        if has_explicit:
+            trace_res = self._run_scan_trace()
+            for cname, crep in trace_res.chain_reports.items():
+                for pos, gid in enumerate(crep.traced_gate_ids):
+                    el = rep.all_elements.get(gid)
+                    if el is not None and not el.chain_name:
+                        el.chain_name = cname
+                        el.chain_position = pos
+        elif self.last_scan_plan is not None:
+            for ch in self.last_scan_plan.all_chains:
+                for pos, vel in enumerate(ch.elements):
+                    el = rep.all_elements.get(vel.gate_id)
+                    if el is not None and not el.chain_name:
+                        el.chain_name = ch.name
+                        el.chain_position = pos
         return rep.format_scan_elements_report(
             scannable_only=parsed.flag("-scannable"),
             non_scannable_only=parsed.flag("-non_scannable"),
@@ -5762,6 +6971,7 @@ class CommandDispatcher:
         self.last_drc_report = None
         self.last_scannability_report = None
         self.session.drc_violations.clear()
+        self.session.faults.clear()
         self.session.has_fatal_drc_errors = False
         if self.session.design is not None:
             self.session.design.attributes.pop("scan_elements", None)
@@ -5813,6 +7023,15 @@ class CommandDispatcher:
         )
         self.last_test_logic_result = tl_res
         if tl_res.total_fixes > 0:
+            if run_scan and (tl_res.resets_fixed > 0 or tl_res.sets_fixed > 0 or tl_res.clocks_fixed > 0):
+                tctrl = self.testability_fixer.options.test_logic.test_control_signal
+                self.tied_signals.setdefault(tctrl, "1")
+                if self.session.design is not None:
+                    dsigs = self.session.design.attributes.setdefault("dft_signals", {})
+                    dsigs.setdefault(
+                        tctrl,
+                        {"signal_type": "test_mode", "port_name": tctrl, "active_polarity": "1"},
+                    )
             self._refresh_after_design_edit()
 
         scan_res: ScanInsertionResult | None = None
@@ -5827,6 +7046,7 @@ class CommandDispatcher:
                 si_connections=si_connections,
                 so_connections=so_connections,
                 existing_plan=self.last_scan_plan,
+                drc_context=self._build_drc_context(),
             )
             self.last_scan_insertion_result = scan_res
             if scan_res.stitched_segment_names and self.session.design is not None:
@@ -5835,7 +7055,7 @@ class CommandDispatcher:
                     if sn not in cur_s:
                         cur_s.append(sn)
                 self.session.design.attributes["_stitched_scan_segments"] = cur_s
-            if scan_res.stitched_chains > 0 or scan_res.replaced_flops > 0:
+            if scan_res.stitched_chains > 0 or scan_res.replaced_flops > 0 or scan_res.preserved_chains > 0:
                 self._refresh_after_design_edit()
                 self.last_scan_plan = None
                 self.last_trace_result = None
@@ -5846,7 +7066,9 @@ class CommandDispatcher:
         summary = loop_res.format_summary()
         if tl_res.total_fixes > 0:
             summary = f"{summary} | {tl_res.format_summary()}"
-        if scan_res is not None and (scan_res.stitched_chains > 0 or scan_res.replaced_flops > 0):
+        if scan_res is not None and (
+            scan_res.stitched_chains > 0 or scan_res.replaced_flops > 0 or scan_res.preserved_chains > 0
+        ):
             summary = f"{summary} | {scan_res.format_summary()}"
         return summary
 
@@ -6047,7 +7269,57 @@ class CommandDispatcher:
         self.session.transcript.log_note(f"insert_testability_logic: {summary}")
         return summary
 
+    def _apply_lockup_and_pipelining_switches(self, parsed: ParsedCommandArgs) -> None:
+        if parsed.get("-lockup_cell_type"):
+            self.scan_planner.lockup_options.lockup_cell_type = str(parsed.get("-lockup_cell_type")).lower()
+            self.scan_planner.lockup_options.__post_init__()
+            self.last_scan_plan = None
+
+        pipe_raw = parsed.get("-si_pipelining")
+        pt_raw = parsed.get("-si_pipelining_type")
+        if pipe_raw is not None or pt_raw is not None:
+            sp = self.scan_planner.si_pipelining
+            placement: str | None = None
+            if pt_raw is not None:
+                pt = str(pt_raw).strip().lower()
+                if pt in ("posedge", "negedge"):
+                    sp.pipeline_type = pt
+                elif pt in ("head", "tail", "both"):
+                    placement = pt
+            if pipe_raw is not None:
+                s = str(pipe_raw).strip().lower()
+                if s in ("off", "false", "no", "0"):
+                    stages = 0
+                elif s in ("on", "true", "yes"):
+                    stages = max(1, sp.si_stages or sp.so_stages or 1)
+                else:
+                    try:
+                        stages = int(s)
+                    except ValueError as exc:
+                        raise TessentCommandError(
+                            f"Invalid -si_pipelining value '{pipe_raw}'; expected on, off, or integer >= 0.",
+                            code="CMD-005",
+                        ) from exc
+                if stages == 0:
+                    sp.si_stages = 0
+                    sp.so_stages = 0
+                elif placement == "tail":
+                    sp.so_stages = stages
+                elif placement == "both":
+                    sp.si_stages = stages
+                    sp.so_stages = stages
+                else:
+                    sp.si_stages = stages
+            elif placement in ("head", "tail", "both"):
+                if placement in ("head", "both") and sp.si_stages == 0:
+                    sp.si_stages = 1
+                if placement in ("tail", "both") and sp.so_stages == 0:
+                    sp.so_stages = 1
+            sp.__post_init__()
+            self.last_scan_plan = None
+
     def _h_insert_test_logic(self, parsed: ParsedCommandArgs) -> str:
+        self._apply_lockup_and_pipelining_switches(parsed)
         scan_opt = str(parsed.get("-scan") or "on").strip().lower()
         run_scan = scan_opt != "off"
         si_conns = [
@@ -6066,6 +7338,24 @@ class CommandDispatcher:
             si_connections=si_conns,
             so_connections=so_conns,
         )
+        write_tsdb = str(parsed.get("-write_in_tsdb") or "off").strip().lower() == "on"
+        if write_tsdb and self.session.design is not None:
+            design_id = str(parsed.get("-design_id") or "gate")
+            self.tcd.extract_from_design(
+                self.session.design,
+                scan_modes=self.session.scan_modes,
+                design_id=design_id,
+            )
+            cinfo = self.tsdb.write_tsdb_data(
+                self.session.design,
+                design_id=design_id,
+                context=self.session.context.full_display,
+                scan_modes=self.session.scan_modes,
+                flat_model=self.session.flat_model,
+                cell_registry=self.cell_registry,
+                replace=True,
+            )
+            summary = f"{summary} | tsdb={cinfo.path}"
         self.session.transcript.log_note(f"insert_test_logic: {summary}")
         return summary
 
@@ -6180,6 +7470,8 @@ class CommandDispatcher:
         if parsed.get("-clock_edge_policy"):
             opt.clock_edge_policy = str(parsed.get("-clock_edge_policy")).lower()
         opt.__post_init__()
+        self._apply_lockup_and_pipelining_switches(parsed)
+        self.last_scan_plan = None
         if self.session.design is not None:
             self.session.design.attributes["scan_insertion_options"] = opt.to_dict()
         d = opt.to_dict()
@@ -6332,6 +7624,7 @@ class CommandDispatcher:
         if parsed.get("-edge") is not None:
             lk.edge_lockup = str(parsed.get("-edge")).lower() == "on"
         lk.__post_init__()
+        self.last_scan_plan = None
         d = lk.to_dict()
         return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
 
@@ -6349,6 +7642,7 @@ class CommandDispatcher:
         if parsed.get("-pipeline_type"):
             sp.pipeline_type = str(parsed.get("-pipeline_type")).lower()
         sp.__post_init__()
+        self.last_scan_plan = None
         d = sp.to_dict()
         return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
 
@@ -6357,8 +7651,55 @@ class CommandDispatcher:
         d = self.scan_planner.si_pipelining.to_dict()
         return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
 
+    def _h_set_multibit_scan_options(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.scan_planner.multibit_options
+        cand = MultibitScanOptions(
+            enabled=(
+                str(parsed.get("-enabled")).lower() == "on"
+                if parsed.get("-enabled") is not None
+                else cur.enabled
+            ),
+            internal_stitch=(
+                str(parsed.get("-internal_stitch")).lower() == "on"
+                if parsed.get("-internal_stitch") is not None
+                else cur.internal_stitch
+            ),
+            split_multibit=(
+                str(parsed.get("-split_multibit")).lower() == "on"
+                if parsed.get("-split_multibit") is not None
+                else cur.split_multibit
+            ),
+            max_tray_bits=(
+                int(parsed.get("-max_tray_bits"))
+                if parsed.get("-max_tray_bits") is not None
+                else cur.max_tray_bits
+            ),
+        )
+        self.scan_planner.multibit_options = cand
+        self.last_scan_plan = None
+        d = cand.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_get_multibit_scan_options(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        d = self.scan_planner.multibit_options.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
     def _h_report_scan_volume(self, parsed: ParsedCommandArgs) -> str:
         pats = int(parsed.get("-patterns")) if parsed.get("-patterns") is not None else 100
+        has_explicit = any(m.chains for m in self.session.scan_modes.values())
+        if has_explicit:
+            trace_res = self._run_scan_trace()
+            if trace_res.chain_reports:
+                cls_rep = self._run_scannability_classification()
+                design_name = self.session.design.top_module if self.session.design is not None else ""
+                return format_traced_scan_volume_report(
+                    design_name=design_name,
+                    total_scannable=len(cls_rep.scannable_elements),
+                    total_non_scannable=len(cls_rep.non_scannable_elements),
+                    chain_reports=trace_res.chain_reports,
+                    pattern_count=pats,
+                )
         if self.last_scan_plan is None:
             self._ensure_flat_model_ready()
             self.last_scan_plan = self.scan_planner.plan(
@@ -6366,6 +7707,1204 @@ class CommandDispatcher:
                 segments=self.scan_segments,
             )
         return self.last_scan_plan.format_scan_volume_report(pattern_count=pats)
+
+    def _h_write_atpg_setup(self, parsed: ParsedCommandArgs) -> str:
+        if self.session.design is None:
+            raise TessentCommandError("No active design loaded.", code="CMD-004")
+        bundle = generate_atpg_setup(
+            self.session.design,
+            base_path=parsed.get("base_path"),
+            scan_modes=self.session.scan_modes,
+            flat_model=self.session.flat_model,
+            cell_registry=self.cell_registry,
+            mode_name=parsed.get("-mode"),
+            design_id=str(parsed.get("-design_id") or "gate"),
+            replace=parsed.flag("-replace"),
+            emit_scandef=parsed.flag("-scandef"),
+            emit_verilog=parsed.flag("-verilog"),
+        )
+        self.tcd.extract_from_design(
+            self.session.design,
+            scan_modes=self.session.scan_modes,
+            design_id=str(parsed.get("-design_id") or "gate"),
+        )
+        msg = bundle.format_summary()
+        self.session.transcript.log_note(msg)
+        return msg
+
+    def _h_write_scan_setup(self, parsed: ParsedCommandArgs) -> str:
+        if self.session.design is None:
+            raise TessentCommandError("No active design loaded.", code="CMD-004")
+        script = render_scan_setup_script(
+            self.session.design,
+            planner=self.scan_planner,
+            scan_modes=self.session.scan_modes,
+            segments=self.scan_segments,
+            mode_name=parsed.get("-mode"),
+        )
+        out = parsed.get("output_file")
+        if out is not None:
+            dest = Path(out)
+            if dest.exists() and not parsed.flag("-replace"):
+                raise TessentCommandError(
+                    f"Output file already exists: '{dest}'. Pass -replace to overwrite.",
+                    code="CMD-017",
+                )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(script, encoding="utf-8")
+            self.session.transcript.log_note(f"write_scan_setup: wrote '{dest}'.")
+            return str(dest)
+        return script
+
+    # --- Stage H Phase 51: Fault Manager Handlers ---
+
+    def _h_set_fault_type(self, parsed: ParsedCommandArgs) -> str:
+        ft = str(parsed.get("fault_type")).strip().lower()
+        from agent_mama.atpg.fault_manager import VALID_FAULT_MODELS
+
+        if ft not in VALID_FAULT_MODELS:
+            raise TessentCommandError(
+                f"Invalid fault type '{ft}'; expected one of {sorted(VALID_FAULT_MODELS)}.",
+                code="CMD-005",
+            )
+        self.fault_manager.options.fault_type = ft
+        return ft
+
+    def _h_get_fault_type(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return self.fault_manager.options.fault_type
+
+    def _h_set_fault_mode(self, parsed: ParsedCommandArgs) -> str:
+        fm = str(parsed.get("mode")).strip().lower()
+        from agent_mama.atpg.fault_manager import VALID_FAULT_MODES
+
+        if fm not in VALID_FAULT_MODES:
+            raise TessentCommandError(
+                f"Invalid fault mode '{fm}'; expected one of {sorted(VALID_FAULT_MODES)}.",
+                code="CMD-005",
+            )
+        self.fault_manager.options.fault_mode = fm
+        return fm
+
+    def _h_get_fault_mode(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return self.fault_manager.options.fault_mode
+
+    def _h_add_nofaults(self, parsed: ParsedCommandArgs) -> str:
+        stuck = str(parsed.get("-stuck")) if parsed.get("-stuck") is not None else None
+        added: list[str] = []
+        for item in parsed.get("targets") or ():
+            for tgt in (item if isinstance(item, (list, tuple)) else [item]):
+                spec = self.fault_manager.add_nofault(str(tgt), stuck_only=stuck)
+                added.append(spec.target)
+        return format_tcl_list(added)
+
+    def _h_delete_nofaults(self, parsed: ParsedCommandArgs) -> str:
+        if parsed.flag("-all") or not parsed.get("targets"):
+            removed = self.fault_manager.delete_nofaults(clear_all=True)
+            return format_tcl_list(removed)
+        tgts = [
+            str(tgt)
+            for item in (parsed.get("targets") or ())
+            for tgt in (item if isinstance(item, (list, tuple)) else [item])
+        ]
+        return format_tcl_list(self.fault_manager.delete_nofaults(tgts))
+
+    def _h_report_nofaults(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return self.fault_manager.format_nofaults_report()
+
+    def _h_set_fault_sampling(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.fault_manager.options.sampling
+        raw_pct = parsed.get("-percentage") if parsed.get("-percentage") is not None else parsed.get("percentage")
+        pct = float(raw_pct) if raw_pct is not None else cur.percentage
+        seed = int(parsed.get("-seed")) if parsed.get("-seed") is not None else cur.seed
+        cand = FaultSamplingOptions(percentage=pct, seed=seed)
+        self.fault_manager.options.sampling = cand
+        return f"percentage={cand.percentage} seed={cand.seed}"
+
+    def _h_get_fault_sampling(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        s = self.fault_manager.options.sampling
+        return format_tcl_list(["percentage", str(s.percentage), "seed", str(s.seed)])
+
+    def _h_create_faults(self, parsed: ParsedCommandArgs) -> str:
+        self._ensure_flat_model_ready()
+        assert self.session.flat_model is not None
+        tied_vals: dict[int, str] = {}
+        blocked_ids: set[int] = set()
+        if not parsed.flag("-no_learning"):
+            if self.last_learning_result is None and self.learning_engine.options.enabled:
+                self.last_learning_result = self.learning_engine.analyze(
+                    self.session.flat_model,
+                    tied_signals=self.tied_signals,
+                    input_constraints=self.input_constraints,
+                    cell_constraints=self.cell_constraints,
+                )
+            if self.last_learning_result is not None:
+                tied_vals.update(self.last_learning_result.constant_gates)
+                tied_vals.update(self.last_learning_result.tied_signals)
+                blocked_ids.update(self.last_learning_result.blocked_cones)
+
+        faults, rep = self.fault_manager.create_faults(
+            self.session.flat_model,
+            design=self.session.design,
+            tied_gate_values=tied_vals,
+            blocked_gate_ids=blocked_ids,
+        )
+        self.session.faults = faults
+        msg = rep.format_summary()
+        self.session.transcript.log_note(msg)
+        return msg
+
+    def _h_delete_faults(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        cnt = len(self.session.faults)
+        self.session.faults.clear()
+        return f"deleted={cnt}"
+
+    def _h_read_faults(self, parsed: ParsedCommandArgs) -> str:
+        src = Path(parsed.get("file"))
+        loaded = read_faults_file(src, flat_model=self.session.flat_model)
+        if not parsed.flag("-retain_code"):
+            for f in loaded:
+                f.fault_class = FaultClass.ND
+                f.detected_pattern_id = None
+        if parsed.flag("-replace") or not self.session.faults:
+            self.session.faults = loaded
+        else:
+            offset = len(self.session.faults)
+            for idx, f in enumerate(loaded):
+                f.fault_id = offset + idx
+            self.session.faults.extend(loaded)
+        msg = f"read_faults: loaded {len(loaded)} fault site(s) from '{src}'."
+        self.session.transcript.log_note(msg)
+        return msg
+
+    def _h_write_faults(self, parsed: ParsedCommandArgs) -> str:
+        design_name = self.session.design.top_module if self.session.design is not None else ""
+        dest = write_faults_file(
+            parsed.get("file"),
+            self.session.faults,
+            design_name=design_name,
+            replace=parsed.flag("-replace"),
+        )
+        msg = f"write_faults: wrote {len(self.session.faults)} fault site(s) to '{dest}'."
+        self.session.transcript.log_note(msg)
+        return msg
+
+    def _h_set_fault_status(self, parsed: ParsedCommandArgs) -> str:
+        raw_cls = parsed.get("-class")
+        if not raw_cls:
+            raise TessentCommandError("set_fault_status requires -class.", code="CMD-006")
+        try:
+            new_cls = FaultClass(str(raw_cls).strip().upper())
+        except ValueError as exc:
+            raise TessentCommandError(f"Unknown fault class '{raw_cls}'.", code="CMD-005") from exc
+        tgt = str(parsed.get("target"))
+        tfilt = str(parsed.get("-type")).strip().upper() if parsed.get("-type") else None
+        updated = 0
+        for f in self.session.faults:
+            if tfilt and f.fault_type.value.upper() != tfilt:
+                continue
+            if str(f.fault_id) == tgt or f.hier_pin == tgt or tgt in f.hier_pin:
+                f.fault_class = new_cls
+                updated += 1
+        return f"updated={updated}"
+
+    def _h_report_fault_classes(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return format_fault_classes_report(
+            self.session.faults,
+            possible_credit=self.fault_simulator.options.possible_credit,
+        )
+
+    def _h_compare_fault_lists(self, parsed: ParsedCommandArgs) -> str:
+        f1 = read_faults_file(parsed.get("file1"), flat_model=self.session.flat_model)
+        if parsed.get("file2") is not None:
+            f2 = read_faults_file(parsed.get("file2"), flat_model=self.session.flat_model)
+        else:
+            f2 = self.session.faults
+        return compare_fault_lists(f1, f2).format_report()
+
+    def _h_report_faults(self, parsed: ParsedCommandArgs) -> str:
+        pat = parsed.get("pattern")
+        mod = parsed.get("-module")
+        if mod and not pat:
+            pat = mod
+        return format_faults_report(
+            self.session.faults,
+            class_filter=parsed.get("-class"),
+            type_filter=parsed.get("-type"),
+            pattern_filter=pat,
+        )
+
+    def _h_get_faults(self, parsed: ParsedCommandArgs) -> str:
+        col = self.collections.get_faults(
+            parsed.get("patterns"),
+            filter_expr=parsed.get("-filter"),
+            regexp=parsed.flag("-regexp"),
+            nocase=parsed.flag("-nocase"),
+        )
+        return col.handle
+
+    # --- Stage H Phase 52: 64-Bit Bit-Parallel Fault Simulator Handlers ---
+
+    def _h_set_possible_credit(self, parsed: ParsedCommandArgs) -> str:
+        raw = parsed.get("-credit") if parsed.get("-credit") is not None else parsed.get("credit")
+        if raw is None:
+            raise TessentCommandError("set_possible_credit requires a percentage (0..100).", code="CMD-006")
+        pct = float(raw)
+        if not (0.0 <= pct <= 100.0):
+            raise TessentCommandError(
+                f"Invalid possible credit '{pct}%'; expected 0 <= credit <= 100.",
+                code="CMD-005",
+            )
+        self.fault_simulator.options.possible_credit = pct / 100.0
+        return f"{pct}%"
+
+    def _h_get_possible_credit(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return f"{self.fault_simulator.options.possible_credit * 100.0:.1f}%"
+
+    def _collect_atpg_context_maps(
+        self,
+    ) -> tuple[dict[str, str], dict[int, str], dict[str, str], set[int], bool]:
+        """Extract tied PIs, tied gates, clock off-states, blocked IDs & constraint flag."""
+        self._ensure_flat_model_ready()
+        assert self.session.flat_model is not None
+
+        if any(len(ch.element_gate_ids) == 0 and ch.scan_in for sm in self.session.scan_modes.values() for ch in sm.chains):
+            self._run_scan_trace()
+
+        tied_pis = dict(self.tied_signals)
+        tied_pis.update(self.input_constraints)
+
+        clock_offs: dict[str, str] = {}
+        if self.session.design is not None:
+            clks = self.session.design.attributes.get("clocks", {})
+            if isinstance(clks, dict):
+                for cname, meta in clks.items():
+                    off = meta.get("off_state", "0") if isinstance(meta, dict) else "0"
+                    clock_offs[str(cname)] = str(off)
+
+        if self.last_learning_result is None and self.learning_engine.options.enabled:
+            self.last_learning_result = self.learning_engine.analyze(
+                self.session.flat_model,
+                tied_signals=self.tied_signals,
+                input_constraints=self.input_constraints,
+                cell_constraints=self.cell_constraints,
+            )
+
+        tied_gates: dict[int, str] = {}
+        blocked_ids: set[int] = set()
+        if self.last_learning_result is not None:
+            tied_gates.update(self.last_learning_result.constant_gates)
+            tied_gates.update(self.last_learning_result.tied_signals)
+            blocked_ids.update(self.last_learning_result.blocked_cones)
+
+        # Merge explicit Phase 54 add_atpg_constraints onto PI & internal gate maps
+        if self.atpg_constraints:
+            fm = self.session.flat_model
+            pi_set = set(fm.pi_ids)
+            for spec in self.atpg_constraints:
+                matched = False
+                for g in fm.gates:
+                    cand_names = {g.name}
+                    if g.hier_pin:
+                        cand_names.add(g.hier_pin)
+                    if spec.module:
+                        mod_pref = f"{spec.module}/"
+                        is_match = any(c in (spec.signal, mod_pref + spec.signal) for c in cand_names)
+                    else:
+                        is_match = spec.signal in cand_names or any(c.endswith("/" + spec.signal) for c in cand_names)
+                    if is_match:
+                        matched = True
+                        tied_gates[g.gate_id] = spec.value
+                        if g.gate_id in pi_set:
+                            tied_pis[g.hier_pin or g.name] = spec.value
+                            tied_pis[spec.signal] = spec.value
+                if not matched:
+                    tied_pis[spec.signal] = spec.value
+
+        has_constraints = bool(self.input_constraints or self.cell_constraints or self.atpg_constraints)
+        return tied_pis, tied_gates, clock_offs, blocked_ids, has_constraints
+
+    def _h_simulate_patterns(self, parsed: ParsedCommandArgs) -> str:
+        return execute_simulate_patterns(self, parsed)
+
+    def _h_verify_patterns(self, parsed: ParsedCommandArgs) -> str:
+        return execute_verify_patterns(self, parsed)
+
+    def _h_set_pattern_filtering(self, parsed: ParsedCommandArgs) -> str:
+        return execute_set_pattern_filtering(self, parsed)
+
+    def _h_get_pattern_filtering(self, parsed: ParsedCommandArgs) -> str:
+        return execute_get_pattern_filtering(self, parsed)
+
+    def _h_reset_pattern_filtering(self, parsed: ParsedCommandArgs) -> str:
+        return execute_reset_pattern_filtering(self, parsed)
+
+    def _h_run_testbench_simulations(self, parsed: ParsedCommandArgs) -> str:
+        return execute_run_testbench_simulations(self, parsed)
+
+    def _h_check_testbench_simulations(self, parsed: ParsedCommandArgs) -> str:
+        return execute_check_testbench_simulations(self, parsed)
+
+    def _h_set_simulation_options(self, parsed: ParsedCommandArgs) -> str:
+        return execute_set_simulation_options(self, parsed)
+
+    def _h_get_simulation_options(self, parsed: ParsedCommandArgs) -> str:
+        return execute_get_simulation_options(self, parsed)
+
+    def _h_report_simulation_logs(self, parsed: ParsedCommandArgs) -> str:
+        return execute_report_simulation_logs(self, parsed)
+
+    def _h_read_sdf(self, parsed: ParsedCommandArgs) -> str:
+        return execute_read_sdf(self, parsed)
+
+    def _h_report_sdf(self, parsed: ParsedCommandArgs) -> str:
+        return execute_report_sdf(self, parsed)
+
+    def _h_delete_sdf(self, parsed: ParsedCommandArgs) -> str:
+        return execute_delete_sdf(self, parsed)
+
+    def _h_set_sdf_options(self, parsed: ParsedCommandArgs) -> str:
+        return execute_set_sdf_options(self, parsed)
+
+    def _h_get_sdf_options(self, parsed: ParsedCommandArgs) -> str:
+        return execute_get_sdf_options(self, parsed)
+
+    def _h_report_timing_violations(self, parsed: ParsedCommandArgs) -> str:
+        return execute_report_timing_violations(self, parsed)
+
+    def _h_set_vcd_options(self, parsed: ParsedCommandArgs) -> str:
+        return execute_set_vcd_options(self, parsed)
+
+    def _h_get_vcd_options(self, parsed: ParsedCommandArgs) -> str:
+        return execute_get_vcd_options(self, parsed)
+
+    def _h_write_vcd(self, parsed: ParsedCommandArgs) -> str:
+        return execute_write_vcd(self, parsed)
+
+    def _h_compare_simulation_waveforms(self, parsed: ParsedCommandArgs) -> str:
+        return execute_compare_simulation_waveforms(self, parsed)
+
+    def _h_load_waveform_vcd(self, parsed: ParsedCommandArgs) -> str:
+        return execute_load_waveform_vcd(self, parsed)
+
+    def _h_add_waveform_signals(self, parsed: ParsedCommandArgs) -> str:
+        return execute_add_waveform_signals(self, parsed)
+
+    def _h_remove_waveform_signals(self, parsed: ParsedCommandArgs) -> str:
+        return execute_remove_waveform_signals(self, parsed)
+
+    def _h_set_waveform_radix(self, parsed: ParsedCommandArgs) -> str:
+        return execute_set_waveform_radix(self, parsed)
+
+    def _h_jump_waveform_time(self, parsed: ParsedCommandArgs) -> str:
+        return execute_jump_waveform_time(self, parsed)
+
+    def _h_jump_waveform_mismatch(self, parsed: ParsedCommandArgs) -> str:
+        return execute_jump_waveform_mismatch(self, parsed)
+
+    def _h_add_waveform_cursor(self, parsed: ParsedCommandArgs) -> str:
+        return execute_add_waveform_cursor(self, parsed)
+
+    def _h_clear_waveform_cursors(self, parsed: ParsedCommandArgs) -> str:
+        return execute_clear_waveform_cursors(self, parsed)
+
+    def _h_analyze_simulation_mismatches(self, parsed: ParsedCommandArgs) -> str:
+        return execute_analyze_simulation_mismatches(self, parsed)
+
+    def _h_report_mismatch_sources(self, parsed: ParsedCommandArgs) -> str:
+        return execute_report_mismatch_sources(self, parsed)
+
+    def _h_write_failures(self, parsed: ParsedCommandArgs) -> str:
+        return execute_write_failures(self, parsed)
+
+    def _h_read_failures(self, parsed: ParsedCommandArgs) -> str:
+        return execute_read_failures(self, parsed)
+
+    def _h_diagnose_failures(self, parsed: ParsedCommandArgs) -> str:
+        return execute_diagnose_failures(self, parsed)
+
+    def _h_write_diagnosis(self, parsed: ParsedCommandArgs) -> str:
+        return execute_write_diagnosis(self, parsed)
+
+    def _h_display_diagnosis_report(self, parsed: ParsedCommandArgs) -> str:
+        return execute_display_diagnosis_report(self, parsed)
+
+    def _h_set_diagnosis_options(self, parsed: ParsedCommandArgs) -> str:
+        return execute_set_diagnosis_options(self, parsed)
+
+    def _h_get_diagnosis_options(self, parsed: ParsedCommandArgs) -> str:
+        return execute_get_diagnosis_options(self, parsed)
+
+    def _h_clear_diagnosis(self, parsed: ParsedCommandArgs) -> str:
+        return execute_clear_diagnosis(self, parsed)
+
+    def _h_create_dft_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_create_dft_specification(self, parsed)
+
+    def _h_get_dft_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_get_dft_specification(self, parsed)
+
+    def _h_set_dft_specification_requirements(self, parsed: ParsedCommandArgs) -> str:
+        return execute_set_dft_specification_requirements(self, parsed)
+
+    def _h_validate_dft_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_validate_dft_specification(self, parsed)
+
+    def _h_report_dft_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_report_dft_specification(self, parsed)
+
+    def _h_write_dft_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_write_dft_specification(self, parsed)
+
+    def _h_read_dft_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_read_dft_specification(self, parsed)
+
+    def _h_delete_dft_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_delete_dft_specification(self, parsed)
+
+    def _h_process_dft_specification(self, parsed: ParsedCommandArgs) -> str:
+        return execute_process_dft_specification(self, parsed)
+
+    # --- Stage H Phase 53: Chain Test & Random Pattern ATPG Handlers ---
+
+    def _h_set_chain_test(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.chain_test
+        en = cur.enabled
+        if parsed.flag("-on"):
+            en = True
+        elif parsed.flag("-off"):
+            en = False
+        elif parsed.get("state") is not None:
+            en = str(parsed.get("state")).lower() == "on"
+        seq = str(parsed.get("-sequence")) if parsed.get("-sequence") is not None else cur.sequence
+        cand = ChainTestOptions(enabled=en, sequence=seq)
+        self.atpg_engine.options.chain_test = cand
+        return format_tcl_list(["enabled", "on" if cand.enabled else "off", "sequence", cand.sequence])
+
+    def _h_get_chain_test(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        c = self.atpg_engine.options.chain_test
+        return format_tcl_list(["enabled", "on" if c.enabled else "off", "sequence", c.sequence])
+
+    def _h_set_random_patterns(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.random
+        raw_en = parsed.get("-enabled") if parsed.get("-enabled") is not None else parsed.get("state")
+        en = (str(raw_en).lower() == "on") if raw_en is not None else cur.enabled
+        cand = RandomPatternOptions(
+            enabled=en,
+            batch_size=int(parsed.get("-batch_size")) if parsed.get("-batch_size") is not None else cur.batch_size,
+            max_passes=int(parsed.get("-max_passes")) if parsed.get("-max_passes") is not None else cur.max_passes,
+            min_detect_pct=(
+                float(parsed.get("-min_detect_pct"))
+                if parsed.get("-min_detect_pct") is not None
+                else cur.min_detect_pct
+            ),
+            seed=int(parsed.get("-seed")) if parsed.get("-seed") is not None else cur.seed,
+            skip_on_constraints=(
+                str(parsed.get("-skip_on_constraints")).lower() == "on"
+                if parsed.get("-skip_on_constraints") is not None
+                else cur.skip_on_constraints
+            ),
+        )
+        self.atpg_engine.options.random = cand
+        d = cand.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_get_random_patterns(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        d = self.atpg_engine.options.random.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_set_contention_handling(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.contention
+        raw_m = parsed.get("-bus") if parsed.get("-bus") is not None else parsed.get("mode")
+        mode = str(raw_m).lower() if raw_m is not None else cur.mode
+        skip_r = (
+            str(parsed.get("-skip_random")).lower() == "on"
+            if parsed.get("-skip_random") is not None
+            else cur.skip_random_on_contention
+        )
+        cand = ContentionHandlingOptions(mode=mode, skip_random_on_contention=skip_r)
+        self.atpg_engine.options.contention = cand
+        return format_tcl_list(["mode", cand.mode, "skip_random_on_contention", str(cand.skip_random_on_contention)])
+
+    def _h_get_contention_handling(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        c = self.atpg_engine.options.contention
+        return format_tcl_list(["mode", c.mode, "skip_random_on_contention", str(c.skip_random_on_contention)])
+
+    def _h_create_patterns(self, parsed: ParsedCommandArgs) -> str:
+        tied_pis, tied_gates, clock_offs, blocked_ids, has_constraints = self._collect_atpg_context_maps()
+        assert self.session.flat_model is not None
+
+        if not self.session.faults:
+            self.session.faults, _ = self.fault_manager.create_faults(
+                self.session.flat_model,
+                design=self.session.design,
+                tied_gate_values=tied_gates,
+                blocked_gate_ids=blocked_ids,
+            )
+
+        orig_ct = self.atpg_engine.options.chain_test.enabled
+        orig_rand = self.atpg_engine.options.random.enabled
+        orig_det = self.atpg_engine.options.deterministic
+        try:
+            if parsed.get("-chain_test") is not None:
+                self.atpg_engine.options.chain_test.enabled = str(parsed.get("-chain_test")).lower() == "on"
+            if parsed.get("-random") is not None:
+                self.atpg_engine.options.random.enabled = str(parsed.get("-random")).lower() == "on"
+            if parsed.get("-deterministic") is not None:
+                self.atpg_engine.options.deterministic = str(parsed.get("-deterministic")).lower() == "on"
+            design_name = self.session.design.top_module if self.session.design is not None else "design"
+            mapped_excs = (
+                self.sdc.map_to_flat_model(self.session.flat_model)
+                if (self.sdc.document.false_paths or self.sdc.document.multicycle_paths)
+                else ()
+            )
+            if not self.atpg_engine.options.transition.capture_clocks and clock_offs:
+                self.atpg_engine.options.transition.capture_clocks = tuple(sorted(clock_offs))
+            if self.session.design is not None and self.session.scan_modes:
+                bind_edt_chain_gate_ids(self.session.flat_model, self.session.design, self.session.scan_modes)
+
+            eff_modes = list(self.session.scan_modes.values())
+            eff_mode_name = next(iter(self.session.scan_modes), "internal")
+            if self.session.design is not None and isinstance(self.session.design.attributes.get("edt_metadata"), dict):
+                edt_plugin = self.plugin_registry.get("edt")
+                byp_pin = str(self.session.design.attributes["edt_metadata"].get("edt_bypass_pin", "edt_bypass"))
+                use_bypass = (
+                    (edt_plugin is not None and getattr(edt_plugin, "bypass_mode_enabled", False))
+                    or self.input_constraints.get(byp_pin) == "1"
+                )
+                if use_bypass and "edt_bypass" in self.session.scan_modes:
+                    eff_mode_name = "edt_bypass"
+                    eff_modes = [self.session.scan_modes["edt_bypass"]]
+                elif "edt" in self.session.scan_modes:
+                    eff_mode_name = "edt"
+                    eff_modes = [self.session.scan_modes["edt"]]
+
+            rep = self.atpg_engine.create_patterns(
+                self.session.flat_model,
+                self.session.faults,
+                design_name=design_name,
+                scan_modes=eff_modes,
+                tied_pi_values=tied_pis,
+                tied_gate_values=tied_gates,
+                clock_off_states=clock_offs,
+                has_atpg_constraints=has_constraints,
+                has_cell_constraints=bool(self.cell_constraints),
+                mapped_sdc_exceptions=mapped_excs,
+                simulator=self.fault_simulator,
+                fault_type=self.fault_manager.options.fault_type,
+                mode_name=eff_mode_name,
+            )
+        finally:
+            self.atpg_engine.options.chain_test.enabled = orig_ct
+            self.atpg_engine.options.random.enabled = orig_rand
+            self.atpg_engine.options.deterministic = orig_det
+
+        final_ps = postprocess_edt_atpg_patterns(self, rep.pattern_set)
+        self.session.pattern_set = final_ps
+        self.session.unsaved_patterns = bool(final_ps.patterns)
+        table = rep.format_progress_table()
+        self.session.transcript.log_raw(table)
+        return table
+
+    def _h_report_patterns(self, parsed: ParsedCommandArgs) -> str:
+        ps = self.session.pattern_set
+        if ps is None or not ps.patterns:
+            return "// No patterns stored in session."
+        tfilt = str(parsed.get("-type")).strip().lower() if parsed.get("-type") else None
+        pats = [p for p in ps.patterns if not tfilt or p.pattern_type.value == tfilt]
+        by_type: dict[str, int] = {}
+        for p in pats:
+            by_type[p.pattern_type.value] = by_type.get(p.pattern_type.value, 0) + 1
+        total_cycles = sum(p.cycles for p in pats)
+        lines = [
+            f"// Patterns Report (set={ps.name}, count={len(pats)}, chains={len(ps.chain_order)}, total_cycles={total_cycles}):",
+            "  by_type: " + ", ".join(f"{k}={v}" for k, v in sorted(by_type.items())),
+        ]
+        if not parsed.flag("-summary"):
+            for p in pats[:25]:
+                lines.append(
+                    f"  pat #{p.pattern_id:<4d} type={p.pattern_type.value:<12s} cycles={p.cycles:<4d} "
+                    f"pi={p.pi_values or '<none>'} po={p.po_expected or '<none>'}"
+                )
+            if len(pats) > 25:
+                lines.append(f"  ... ({len(pats) - 25} more truncated)")
+        return "\n".join(lines)
+
+    def _h_delete_patterns(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        cnt = len(self.session.pattern_set.patterns) if self.session.pattern_set is not None else 0
+        self.session.pattern_set = None
+        self.session.unsaved_patterns = False
+        return f"deleted={cnt}"
+
+    # --- Stage H Phase 54: Deterministic PODEM / FAN ATPG Handlers ---
+
+    def _h_set_abort_limit(self, parsed: ParsedCommandArgs) -> str:
+        raw_lim = parsed.get("-limit") if parsed.get("-limit") is not None else parsed.get("limit")
+        if raw_lim is None:
+            raise TessentCommandError("Missing abort limit integer for set_abort_limit.", code="CMD-005")
+        cur = self.atpg_engine.options.podem
+        cand = PodemOptions(
+            abort_limit=int(raw_lim),
+            max_patterns=cur.max_patterns,
+            cpu_time_limit=cur.cpu_time_limit,
+            use_unique_sensitization=cur.use_unique_sensitization,
+            x_fill_mode=cur.x_fill_mode,
+            seed=cur.seed,
+            collateral_batch_size=cur.collateral_batch_size,
+        )
+        self.atpg_engine.options.podem = cand
+        cur_s = self.atpg_engine.options.sequential
+        cur_s.abort_limit = cand.abort_limit
+        self.atpg_engine.options.transition.abort_limit = cand.abort_limit
+        return str(cand.abort_limit)
+
+    def _h_get_abort_limit(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return str(self.atpg_engine.options.podem.abort_limit)
+
+    def _h_set_atpg_limits(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.podem
+        cand = PodemOptions(
+            abort_limit=int(parsed.get("-abort_limit")) if parsed.get("-abort_limit") is not None else cur.abort_limit,
+            max_patterns=int(parsed.get("-patterns")) if parsed.get("-patterns") is not None else cur.max_patterns,
+            cpu_time_limit=float(parsed.get("-cpu_time")) if parsed.get("-cpu_time") is not None else cur.cpu_time_limit,
+            use_unique_sensitization=(
+                str(parsed.get("-unique_sensitization")).lower() == "on"
+                if parsed.get("-unique_sensitization") is not None
+                else cur.use_unique_sensitization
+            ),
+            x_fill_mode=str(parsed.get("-x_fill")) if parsed.get("-x_fill") is not None else cur.x_fill_mode,
+            seed=cur.seed,
+            collateral_batch_size=cur.collateral_batch_size,
+        )
+        self.atpg_engine.options.podem = cand
+        cur_s = self.atpg_engine.options.sequential
+        cand_s = SequentialAtpgOptions(
+            pattern_mode=cur_s.pattern_mode,
+            sequential_depth=(
+                int(parsed.get("-sequential"))
+                if parsed.get("-sequential") is not None
+                else cur_s.sequential_depth
+            ),
+            multiple_load=cur_s.multiple_load,
+            ram_sequential=cur_s.ram_sequential,
+            ram_depth=int(parsed.get("-ram_depth")) if parsed.get("-ram_depth") is not None else cur_s.ram_depth,
+            transparent_latches=cur_s.transparent_latches,
+            abort_limit=cand.abort_limit,
+            max_patterns=cand.max_patterns,
+            cpu_time_limit=cand.cpu_time_limit,
+            x_fill_mode=cand.x_fill_mode,
+            seed=cand.seed,
+        )
+        self.atpg_engine.options.sequential = cand_s
+        cur_t = self.atpg_engine.options.transition
+        cur_t.abort_limit = cand.abort_limit
+        cur_t.max_patterns = cand.max_patterns
+        cur_t.cpu_time_limit = cand.cpu_time_limit
+        cur_t.x_fill_mode = cand.x_fill_mode
+        if parsed.get("-x_fill") is not None:
+            cur_f = self.atpg_engine.options.fill
+            self.atpg_engine.options.fill = AtpgFillOptions(
+                fill_mode=cand.x_fill_mode,
+                seed=cur_f.seed,
+                low_power=cur_f.low_power,
+                max_toggle_pct=cur_f.max_toggle_pct,
+            )
+        d = cand.to_dict()
+        d["sequential"] = cand_s.sequential_depth
+        d["ram_depth"] = cand_s.ram_depth
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_get_atpg_limits(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        d = self.atpg_engine.options.podem.to_dict()
+        s = self.atpg_engine.options.sequential
+        d["sequential"] = s.sequential_depth
+        d["ram_depth"] = s.ram_depth
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_add_atpg_constraints(self, parsed: ParsedCommandArgs) -> str:
+        default_v = "1" if parsed.flag("-C1") else "0"
+        sig, val = self._parse_constraint_pair(parsed.get("arg1"), parsed.get("arg2"), default_v)
+        if parsed.flag("-C0"):
+            val = "0"
+        elif parsed.flag("-C1"):
+            val = "1"
+        elif parsed.get("-value") is not None:
+            raw_v = str(parsed.get("-value")).strip().upper()
+            val = raw_v[-1]
+        mod = str(parsed.get("-module")).strip() if parsed.get("-module") is not None else None
+        spec = AtpgConstraintSpec(signal=sig, value=val, module=mod)
+        # Replace existing entry matching signal + module if present
+        self.atpg_constraints = [c for c in self.atpg_constraints if not (c.signal == spec.signal and c.module == spec.module)]
+        self.atpg_constraints.append(spec)
+        scope = f"{spec.module}/" if spec.module else ""
+        return f"{scope}{spec.signal}={spec.value}"
+
+    def _h_delete_atpg_constraints(self, parsed: ParsedCommandArgs) -> str:
+        sig = parsed.get("signal")
+        if parsed.flag("-all") or sig is None:
+            cnt = len(self.atpg_constraints)
+            self.atpg_constraints.clear()
+            return f"deleted={cnt}"
+        before = len(self.atpg_constraints)
+        self.atpg_constraints = [c for c in self.atpg_constraints if c.signal != sig]
+        return f"deleted={before - len(self.atpg_constraints)}"
+
+    def _h_report_atpg_constraints(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        if not self.atpg_constraints:
+            return "// No ATPG constraints defined."
+        lines = [f"// ATPG Constraints ({len(self.atpg_constraints)}):"]
+        for c in self.atpg_constraints:
+            scope = f" (module={c.module})" if c.module else ""
+            lines.append(f"  {c.signal} = {c.value}{scope}")
+        return "\n".join(lines)
+
+    def _h_identify_redundant_faults(self, parsed: ParsedCommandArgs) -> str:
+        tied_pis, tied_gates, clock_offs, blocked_ids, has_constraints = self._collect_atpg_context_maps()
+        assert self.session.flat_model is not None
+        if not self.session.faults:
+            self.session.faults, _ = self.fault_manager.create_faults(
+                self.session.flat_model,
+                design=self.session.design,
+                tied_gate_values=tied_gates,
+                blocked_gate_ids=blocked_ids,
+            )
+
+        cur = self.atpg_engine.options.podem
+        opts = PodemOptions(
+            abort_limit=int(parsed.get("-abort_limit")) if parsed.get("-abort_limit") is not None else cur.abort_limit,
+            max_patterns=0,
+            cpu_time_limit=cur.cpu_time_limit,
+            use_unique_sensitization=cur.use_unique_sensitization,
+            x_fill_mode=cur.x_fill_mode,
+            seed=cur.seed,
+            collateral_batch_size=cur.collateral_batch_size,
+        )
+        res = PodemGenerator(opts).generate(
+            self.session.flat_model,
+            self.session.faults,
+            scan_modes=list(self.session.scan_modes.values()),
+            tied_pi_values=tied_pis,
+            tied_gate_values=tied_gates,
+            clock_off_states=clock_offs,
+            has_atpg_constraints=has_constraints,
+            has_cell_constraints=bool(self.cell_constraints),
+            simulator=self.fault_simulator,
+            prove_only=True,
+        )
+        lines = [
+            f"// Redundant Fault Identification (RE={res.redundant_re}, AU={res.untestable_au}, "
+            f"UC={res.aborted_uc}, UO={res.aborted_uo}, backtracks={res.total_backtracks}):"
+        ]
+        if parsed.flag("-report"):
+            for f in self.session.faults:
+                if f.fault_class in (FaultClass.RE, FaultClass.AU, FaultClass.AU_PC, FaultClass.AU_CC, FaultClass.AU_TC):
+                    lines.append(f"  {f.fault_type.value}  {f.fault_class.value:<5s}  {f.hier_pin}")
+        msg = "\n".join(lines)
+        self.session.transcript.log_note(msg)
+        return msg
+
+    def _h_report_aborted_faults(self, parsed: ParsedCommandArgs) -> str:
+        flt = str(parsed.get("-class") or "ALL").strip().upper()
+        target_classes = {FaultClass.UC, FaultClass.UO}
+        if flt == "UC":
+            target_classes = {FaultClass.UC}
+        elif flt == "UO":
+            target_classes = {FaultClass.UO}
+        aborted = [f for f in self.session.faults if f.fault_class in target_classes]
+        uc_cnt = sum(f.equivalent_count for f in aborted if f.fault_class == FaultClass.UC)
+        uo_cnt = sum(f.equivalent_count for f in aborted if f.fault_class == FaultClass.UO)
+        lines = [f"// Aborted Faults Report (total_faults={uc_cnt + uo_cnt}, UC={uc_cnt}, UO={uo_cnt}):"]
+        for f in aborted[:50]:
+            lines.append(f"  {f.fault_type.value:<4s}  {f.fault_class.value:<3s}  {f.hier_pin}")
+        if len(aborted) > 50:
+            lines.append(f"  ... ({len(aborted) - 50} more truncated)")
+        return "\n".join(lines)
+
+    # --- Stage H Phase 55: Sequential Time-Frame ATPG Handlers ---
+
+    def _h_set_pattern_type(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.sequential
+        mode = str(parsed.get("mode")).lower() if parsed.get("mode") is not None else cur.pattern_mode
+        seq_d = int(parsed.get("-sequential")) if parsed.get("-sequential") is not None else cur.sequential_depth
+        mult = (
+            str(parsed.get("-multiple_load")).lower() == "on"
+            if parsed.get("-multiple_load") is not None
+            else (True if mode == "multiple_load" else cur.multiple_load)
+        )
+        ram_s = (
+            str(parsed.get("-ram_sequential")).lower() == "on"
+            if parsed.get("-ram_sequential") is not None
+            else cur.ram_sequential
+        )
+        trans_l = (
+            str(parsed.get("-transparent_latches")).lower() == "on"
+            if parsed.get("-transparent_latches") is not None
+            else cur.transparent_latches
+        )
+        if parsed.get("-sequential") is not None and parsed.get("mode") is None and seq_d >= 2:
+            mode = "multiple_load" if mult else "clock_sequential"
+        cand = SequentialAtpgOptions(
+            pattern_mode=mode,
+            sequential_depth=seq_d,
+            multiple_load=mult,
+            ram_sequential=ram_s,
+            ram_depth=cur.ram_depth,
+            transparent_latches=trans_l,
+            abort_limit=cur.abort_limit,
+            max_patterns=cur.max_patterns,
+            cpu_time_limit=cur.cpu_time_limit,
+            x_fill_mode=cur.x_fill_mode,
+            seed=cur.seed,
+        )
+        self.atpg_engine.options.sequential = cand
+        d = cand.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_get_pattern_type(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        d = self.atpg_engine.options.sequential.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_get_atpg_sequential_depth(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return str(self.atpg_engine.options.sequential.effective_depth)
+
+    def _h_get_atpg_ram_depth(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return str(self.atpg_engine.options.sequential.ram_depth)
+
+    def _h_set_ram_sequential_options(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.sequential
+        raw_en = parsed.get("-enabled") if parsed.get("-enabled") is not None else parsed.get("state")
+        en = (str(raw_en).lower() == "on") if raw_en is not None else (True if parsed.get("-depth") is not None else cur.ram_sequential)
+        depth = int(parsed.get("-depth")) if parsed.get("-depth") is not None else cur.ram_depth
+        cand = SequentialAtpgOptions(
+            pattern_mode=cur.pattern_mode,
+            sequential_depth=cur.sequential_depth,
+            multiple_load=cur.multiple_load,
+            ram_sequential=en,
+            ram_depth=depth,
+            transparent_latches=cur.transparent_latches,
+            abort_limit=cur.abort_limit,
+            max_patterns=cur.max_patterns,
+            cpu_time_limit=cur.cpu_time_limit,
+            x_fill_mode=cur.x_fill_mode,
+            seed=cur.seed,
+        )
+        self.atpg_engine.options.sequential = cand
+        return format_tcl_list(["ram_sequential", "on" if cand.ram_sequential else "off", "ram_depth", str(cand.ram_depth)])
+
+    def _h_get_ram_sequential_options(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        c = self.atpg_engine.options.sequential
+        return format_tcl_list(["ram_sequential", "on" if c.ram_sequential else "off", "ram_depth", str(c.ram_depth)])
+
+    # --- Stage H Phase 56: Transition Delay ATPG (LOC & LOS) & SDC Masking ---
+
+    def _h_set_skewed_load(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.transition
+        if parsed.flag("-on"):
+            sk = True
+        elif parsed.flag("-off"):
+            sk = False
+        elif parsed.get("state") is not None:
+            sk = str(parsed.get("state")).strip().lower() == "on"
+        else:
+            sk = cur.skewed_load
+        mode = "los" if sk else "loc"
+        cand = TransitionAtpgOptions(
+            mode=mode,
+            skewed_load=sk,
+            hold_pi=cur.hold_pi,
+            sdc_masking=cur.sdc_masking,
+            capture_procedure=cur.capture_procedure,
+            capture_clocks=cur.capture_clocks,
+            launch_capture_ratio=cur.launch_capture_ratio,
+            abort_limit=cur.abort_limit,
+            max_patterns=cur.max_patterns,
+            cpu_time_limit=cur.cpu_time_limit,
+            x_fill_mode=cur.x_fill_mode,
+            seed=cur.seed,
+        )
+        self.atpg_engine.options.transition = cand
+        return "on" if cand.skewed_load else "off"
+
+    def _h_get_skewed_load(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return "on" if self.atpg_engine.options.transition.skewed_load else "off"
+
+    def _h_set_transition_holdpi(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.transition
+        if parsed.flag("-on"):
+            hp = True
+        elif parsed.flag("-off"):
+            hp = False
+        elif parsed.get("state") is not None:
+            hp = str(parsed.get("state")).strip().lower() == "on"
+        else:
+            hp = cur.hold_pi
+        cand = TransitionAtpgOptions(
+            mode=cur.mode,
+            skewed_load=cur.skewed_load,
+            hold_pi=hp,
+            sdc_masking=cur.sdc_masking,
+            capture_procedure=cur.capture_procedure,
+            capture_clocks=cur.capture_clocks,
+            launch_capture_ratio=cur.launch_capture_ratio,
+            abort_limit=cur.abort_limit,
+            max_patterns=cur.max_patterns,
+            cpu_time_limit=cur.cpu_time_limit,
+            x_fill_mode=cur.x_fill_mode,
+            seed=cur.seed,
+        )
+        self.atpg_engine.options.transition = cand
+        return "on" if cand.hold_pi else "off"
+
+    def _h_get_transition_holdpi(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return "on" if self.atpg_engine.options.transition.hold_pi else "off"
+
+    def _h_get_atpg_transition_mode(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return self.atpg_engine.options.transition.mode
+
+    def _h_get_atpg_launch_capture_ratio(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return str(self.atpg_engine.options.transition.launch_capture_ratio)
+
+    # --- Stage H Phase 57: Pattern Fill, Compaction, Ordering & N-Detect ---
+
+    def _h_set_atpg_fill(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.fill
+        raw_m = parsed.get("-fill") if parsed.get("-fill") is not None else parsed.get("mode")
+        mode = str(raw_m).strip() if raw_m is not None else cur.fill_mode
+        seed = int(parsed.get("-seed")) if parsed.get("-seed") is not None else cur.seed
+        cand = AtpgFillOptions(
+            fill_mode=mode,
+            seed=seed,
+            low_power=(mode.lower() == "adjacent") or cur.low_power,
+            max_toggle_pct=cur.max_toggle_pct,
+        )
+        self.atpg_engine.options.fill = cand
+        # Propagate underlying PODEM/Sequential/Transition X-fill defaults cleanly
+        sub_fill = "random" if cand.effective_mode == "adjacent" else cand.effective_mode
+        self.atpg_engine.options.podem.x_fill_mode = sub_fill
+        self.atpg_engine.options.podem.seed = cand.seed
+        self.atpg_engine.options.sequential.x_fill_mode = sub_fill
+        self.atpg_engine.options.sequential.seed = cand.seed
+        self.atpg_engine.options.transition.x_fill_mode = sub_fill
+        self.atpg_engine.options.transition.seed = cand.seed
+        if self.session.pattern_set is not None and self.session.pattern_set.patterns:
+            self.session.pattern_set.patterns = apply_atpg_fill(self.session.pattern_set.patterns, cand)
+            self.session.unsaved_patterns = True
+        d = cand.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_get_atpg_x_fill_seed(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return str(self.atpg_engine.options.fill.seed)
+
+    def _h_set_atpg_power_options(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.fill
+        lp = (
+            str(parsed.get("-low_power")).lower() == "on"
+            if parsed.get("-low_power") is not None
+            else cur.low_power
+        )
+        max_tog = (
+            float(parsed.get("-max_toggle"))
+            if parsed.get("-max_toggle") is not None
+            else cur.max_toggle_pct
+        )
+        cand = AtpgFillOptions(
+            fill_mode="adjacent" if lp and cur.fill_mode == "random" else cur.fill_mode,
+            seed=cur.seed,
+            low_power=lp,
+            max_toggle_pct=max_tog,
+        )
+        self.atpg_engine.options.fill = cand
+        if self.session.pattern_set is not None and self.session.pattern_set.patterns:
+            self.session.pattern_set.patterns = apply_atpg_fill(self.session.pattern_set.patterns, cand)
+            self.session.unsaved_patterns = True
+        d = cand.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_get_atpg_power_options(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        d = self.atpg_engine.options.fill.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_compress_patterns(self, parsed: ParsedCommandArgs) -> str:
+        self._ensure_flat_model_ready()
+        assert self.session.flat_model is not None
+        if self.session.pattern_set is None or not self.session.pattern_set.patterns:
+            raise TessentCommandError(
+                "No patterns loaded in session. Run create_patterns first.",
+                code="CMD-004",
+            )
+        tied_pis, tied_gates, _, blocked_ids, _ = self._collect_atpg_context_maps()
+        _ = tied_pis
+        if not self.session.faults:
+            self.session.faults, _ = self.fault_manager.create_faults(
+                self.session.flat_model,
+                design=self.session.design,
+                tied_gate_values=tied_gates,
+                blocked_gate_ids=blocked_ids,
+            )
+
+        cur_c = self.atpg_engine.options.compaction
+        cand_c = CompactionOptions(
+            compaction_mode="static",
+            dynamic_compaction=(
+                str(parsed.get("-dynamic")).lower() == "on"
+                if parsed.get("-dynamic") is not None
+                else cur_c.dynamic_compaction
+            ),
+            static_compaction=(
+                str(parsed.get("-static")).lower() == "on"
+                if parsed.get("-static") is not None
+                else True
+            ),
+            reverse_sim=(
+                str(parsed.get("-reverse_sim")).lower() == "on"
+                if parsed.get("-reverse_sim") is not None
+                else cur_c.reverse_sim
+            ),
+            merge_effort=str(parsed.get("-effort")) if parsed.get("-effort") is not None else cur_c.merge_effort,
+            order_metric=cur_c.order_metric,
+        )
+        self.atpg_engine.options.compaction = cand_c
+
+        mapped_excs = (
+            self.sdc.map_to_flat_model(self.session.flat_model)
+            if (self.sdc.document.false_paths or self.sdc.document.multicycle_paths)
+            else ()
+        )
+        res = PatternCompactor(cand_c, self.atpg_engine.options.fill).compact_patterns(
+            self.session.flat_model,
+            self.session.faults,
+            self.session.pattern_set,
+            scan_modes=list(self.session.scan_modes.values()),
+            tied_gate_values=tied_gates,
+            mapped_sdc_exceptions=mapped_excs,
+            possible_credit=self.fault_simulator.options.possible_credit,
+            transparent_latches=self.atpg_engine.options.sequential.transparent_latches,
+        )
+        self.session.pattern_set = res.pattern_set
+        self.session.unsaved_patterns = bool(res.pattern_set.patterns)
+        st = res.statistics or FaultStatistics.from_faults(
+            self.session.faults, possible_credit=self.fault_simulator.options.possible_credit
+        )
+        msg = (
+            f"// Note: compress_patterns: {res.original_count} -> {res.compacted_count} patterns "
+            f"(-{res.reduction_pct:.2f}%), merged={res.merged_cubes}, dropped={res.dropped_redundant}, "
+            f"detected={res.detected_after} (before={res.detected_before}), "
+            f"test_coverage={st.test_coverage_pct:.2f}%, "
+            f"toggle={res.shift_toggle_pct_before:.1f}%->{res.shift_toggle_pct_after:.1f}%"
+        )
+        self.session.transcript.log_note(msg)
+        return msg
+
+    def _h_order_patterns(self, parsed: ParsedCommandArgs) -> str:
+        self._ensure_flat_model_ready()
+        assert self.session.flat_model is not None
+        if self.session.pattern_set is None or not self.session.pattern_set.patterns:
+            raise TessentCommandError(
+                "No patterns loaded in session. Run create_patterns first.",
+                code="CMD-004",
+            )
+        cur_c = self.atpg_engine.options.compaction
+        metric = (
+            str(parsed.get("-metric") or parsed.get("metric") or cur_c.order_metric)
+            .strip()
+            .lower()
+        )
+        cur_c.order_metric = CompactionOptions(order_metric=metric).order_metric
+        _, tied_gates, _, _, _ = self._collect_atpg_context_maps()
+        mapped_excs = (
+            self.sdc.map_to_flat_model(self.session.flat_model)
+            if (self.sdc.document.false_paths or self.sdc.document.multicycle_paths)
+            else ()
+        )
+        self.session.pattern_set.patterns = order_pattern_set(
+            self.session.flat_model,
+            self.session.faults,
+            self.session.pattern_set.patterns,
+            metric=metric,
+            pi_order=self.session.pattern_set.pi_order,
+            po_order=self.session.pattern_set.po_order,
+            scan_modes=list(self.session.scan_modes.values()),
+            tied_gate_values=tied_gates,
+            mapped_sdc_exceptions=mapped_excs,
+            possible_credit=self.fault_simulator.options.possible_credit,
+            transparent_latches=self.atpg_engine.options.sequential.transparent_latches,
+        )
+        self.session.unsaved_patterns = True
+        return f"// Note: order_patterns: metric={metric}, count={len(self.session.pattern_set.patterns)}"
+
+    def _h_set_multiple_detection(self, parsed: ParsedCommandArgs) -> str:
+        cur = self.atpg_engine.options.multi_detect
+        raw_c = parsed.get("-count") if parsed.get("-count") is not None else parsed.get("count")
+        cnt = int(raw_c) if raw_c is not None else cur.n_detect
+        depth = int(parsed.get("-depth")) if parsed.get("-depth") is not None else cur.n_detect_depth
+        cand = MultipleDetectionOptions(n_detect=cnt, n_detect_depth=depth)
+        self.atpg_engine.options.multi_detect = cand
+        d = cand.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_get_multiple_detection(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        d = self.atpg_engine.options.multi_detect.to_dict()
+        return format_tcl_list([item for k, v in d.items() for item in (str(k), str(v))])
+
+    def _h_get_atpg_n_detect_depth(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return str(self.atpg_engine.options.multi_detect.n_detect_depth)
+
+    def _h_get_atpg_compaction_mode(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return self.atpg_engine.options.compaction.compaction_mode
+
+    def _h_get_atpg_dynamic_compaction(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return "on" if self.atpg_engine.options.compaction.dynamic_compaction else "off"
+
+    def _h_get_atpg_static_compaction(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return "on" if self.atpg_engine.options.compaction.static_compaction else "off"
+
+    def _h_get_atpg_reverse_sim(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return "on" if self.atpg_engine.options.compaction.reverse_sim else "off"
+
+    def _h_get_atpg_pattern_order_metric(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return self.atpg_engine.options.compaction.order_metric
+
+    def _h_get_atpg_merge_effort(self, parsed: ParsedCommandArgs) -> str:
+        _ = parsed
+        return self.atpg_engine.options.compaction.merge_effort
+
+    # --- Stage H Phase 58: Testability Reporting & Fault Diagnostics ---
+
+    def _h_report_statistics(self, parsed: ParsedCommandArgs) -> str:
+        return execute_report_statistics(self, parsed)
+
+    def _h_analyze_fault(self, parsed: ParsedCommandArgs) -> str:
+        return execute_analyze_fault(self, parsed)
 
 
 class TessentShellRuntime:
@@ -6408,6 +8947,9 @@ class TessentShellRuntime:
         self.flattener = self.dispatcher.flattener
         self.learning_engine = self.dispatcher.learning_engine
         self.drc_engine = self.dispatcher.drc_engine
+        self.fault_manager = self.dispatcher.fault_manager
+        self.fault_simulator = self.dispatcher.fault_simulator
+        self.atpg_engine = self.dispatcher.atpg_engine
 
     def eval(self, script: str, *, filename: str = "<shell>") -> str:
         return self.tcl.eval(script, filename=filename)

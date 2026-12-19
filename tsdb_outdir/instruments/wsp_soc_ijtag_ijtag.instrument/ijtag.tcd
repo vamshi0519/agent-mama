@@ -1,0 +1,7 @@
+{
+  "plugin_id": "ijtag",
+  "spec_section": "IjtagNetwork",
+  "instrument_type": "ijtag",
+  "design_name": "wsp_soc",
+  "design_id": "ijtag"
+}

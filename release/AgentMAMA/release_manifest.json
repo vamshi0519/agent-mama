@@ -1,0 +1,10 @@
+{
+  "product": "Agent MAMA",
+  "version": "1.0.0",
+  "executables": [
+    "AgentMAMA.exe",
+    "tessent.exe"
+  ],
+  "file_count": 748,
+  "total_bytes": 34980303
+}

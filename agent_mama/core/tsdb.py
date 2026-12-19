@@ -29,6 +29,10 @@ from agent_mama.core.models import (
     PatternSet,
     ScanMode,
 )
+from agent_mama.core.procfile_engine import (
+    format_procfile,
+    generate_procfile_from_design,
+)
 from agent_mama.core.scandef_param import (
     ScanDefManager,
     build_scandef_from_design,
@@ -527,6 +531,53 @@ class TsdbManager:
                     _write_json(renamed, meta)
         return dst_dir
 
+    def write_instrument_container(
+        self,
+        *,
+        design_name: str,
+        design_id: str = "gate",
+        instrument_type: str,
+        context: str = "dft",
+        files: Mapping[str, str | bytes] | None = None,
+        tcd_data: Mapping[str, Any] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        replace: bool = True,
+    ) -> Path:
+        """Persist a single ``tsdb_outdir/instruments/<design>_<id>_<type>.instrument/`` container."""
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        safe_type = instrument_type.strip().replace("_", "-") or "dft"
+        stem = f"{design_name}_{design_id}"
+        inst_dir = self.output_dir / "instruments" / f"{stem}_{safe_type}.instrument"
+        self._prepare_target_container(
+            inst_dir,
+            design_name=design_name,
+            design_id=design_id,
+            kind="instrument",
+            replace=replace,
+        )
+        info_payload: dict[str, Any] = {
+            "schema_version": "1.0",
+            "design_name": design_name,
+            "design_id": design_id,
+            "instrument_type": safe_type,
+            "raw_instrument_type": instrument_type,
+            "context": context,
+            "created_at": _utc_iso(),
+        }
+        if metadata:
+            info_payload.update(dict(metadata))
+        _write_json(inst_dir / f"{stem}_{safe_type}.tsdb_info", info_payload)
+        if tcd_data is not None:
+            _write_json(inst_dir / f"{safe_type}.tcd", dict(tcd_data))
+        for rel_name, content in (files or {}).items():
+            target = inst_dir / rel_name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                target.write_bytes(content)
+            else:
+                target.write_text(str(content), encoding="utf-8")
+        return inst_dir
+
     # ------------------------------------------------------------------
     # Write Multi-Pass Containers (write_tsdb_data)
     # ------------------------------------------------------------------
@@ -645,13 +696,19 @@ class TsdbManager:
         tcd_mgr.extract_from_design(design, scan_modes=scan_modes, design_id=design_id)
         tcd_mgr.write_core_description(dft_dir / f"{stem}.tcd", replace=True)
 
-        # Emit ScanDEF / ICL / PDL / SDC collateral files
+        # Emit ScanDEF / testproc / ICL / PDL / SDC collateral files
         scandef_doc = build_scandef_from_design(
             design,
             scan_modes=scan_modes,
             flat_model=flat_model,
         )
         (dft_dir / f"{stem}.scandef").write_text(format_scandef(scandef_doc), encoding="utf-8")
+        proc_doc = generate_procfile_from_design(
+            design,
+            scan_modes=scan_modes,
+            core=tcd_mgr.cores.get(dname),
+        )
+        (dft_dir / f"{stem}.testproc").write_text(format_procfile(proc_doc), encoding="utf-8")
         (dft_dir / f"{stem}.icl").write_text(f"// ICL Module {dname} (id={design_id})\nModule {dname} {{}}\n", encoding="utf-8")
         (dft_dir / f"{stem}.pdl").write_text(f"# PDL Procedures for {stem}\niProcsForModule {dname}\n", encoding="utf-8")
         (dft_dir / f"{stem}.sdc").write_text(f"# SDC Constraints for {stem}\n", encoding="utf-8")
@@ -659,26 +716,15 @@ class TsdbManager:
         # 2) Optional instruments/<design>_<id>_<type>.instrument/
         for inst_spec in instruments:
             itype = str(inst_spec.get("type", "dft"))
-            inst_dir = self.output_dir / "instruments" / f"{stem}_{itype}.instrument"
-            self._prepare_target_container(
-                inst_dir,
+            self.write_instrument_container(
                 design_name=dname,
                 design_id=design_id,
-                kind="instrument",
+                instrument_type=itype,
+                context=context,
+                tcd_data=dict(inst_spec),
+                metadata={"spec": dict(inst_spec)},
                 replace=replace,
             )
-            _write_json(
-                inst_dir / f"{stem}_{itype}.tsdb_info",
-                {
-                    "design_name": dname,
-                    "design_id": design_id,
-                    "instrument_type": itype,
-                    "context": context,
-                    "created_at": _utc_iso(),
-                    "spec": dict(inst_spec),
-                },
-            )
-            _write_json(inst_dir / f"{itype}.tcd", dict(inst_spec))
 
         # 3) Optional patterns/<design>_<id>.patterns_spec_<pid> & .patterns_<pid>/
         if pattern_set is not None:

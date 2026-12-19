@@ -24,6 +24,7 @@ from agent_mama.logging_config import (
     get_logger,
 )
 from agent_mama.shell import TessentShellRuntime
+from agent_mama.ui import attach_visualizer_server, launch_visualizer_desktop
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +54,8 @@ def normalize_cli_flags(args: Sequence[str]) -> list[str]:
         "-help": "--help",
         "-h": "--help",
         "-visualizer": "--visualizer",
+        "-smoke_test": "--smoke-test",
+        "-no_browser": "--no-browser",
     }
     return [flag_map.get(tok.lower(), tok) for tok in args]
 
@@ -77,6 +80,9 @@ def build_cli_parser(*, tessent_mode: bool = False) -> argparse.ArgumentParser:
     parser.add_argument("--abort-on-error", action="store_true", default=True, help="Abort dofile on first error.")
     parser.add_argument("--no-abort-on-error", action="store_true", help="Continue dofile execution after errors.")
     parser.add_argument("--visualizer", action="store_true", help="Launch Tessent Visualizer (Stage L).")
+    parser.add_argument("--smoke-test", action="store_true", help="Run headless Visualizer smoke verification and exit.")
+    parser.add_argument("--no-browser", action="store_true", help="Serve Visualizer HTTP/WS without opening a browser window.")
+    parser.add_argument("--port", type=int, default=0, help="Visualizer server port (0 = ephemeral).")
     parser.add_argument("--check-architecture", action="store_true", help="Verify subpackage imports and exit.")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging.")
     return parser
@@ -115,6 +121,7 @@ def run_batch_session(
 
     log_path = Path(logfile) if logfile is not None else None
     with TessentShellRuntime() as sh:
+        viz_server = attach_visualizer_server(sh.dispatcher)
         sh.session.set_screen_display(screen_display)
         if tsdb_dir is not None:
             p_tsdb = sh.tsdb.set_tsdb_output_directory(tsdb_dir)
@@ -131,6 +138,8 @@ def run_batch_session(
                 sh.dispatcher.dispatch_argv(["dofile", str(dofile_path)])
         except ShellExitRequest as sig:
             exit_code = sig.code
+        finally:
+            viz_server.stop()
         stdout_text = "".join(sh.tcl.stdout_buffer)
 
     return TessentBatchResult(
@@ -179,9 +188,12 @@ def run_cli(argv: Sequence[str] | None = None, *, tessent_mode: bool = False) ->
             )
             return res.exit_code
 
-        if parsed.visualizer:
-            logger.info("Visualizer UI host is scheduled for Stage L (Phases 77-80).")
-            return 0
+        if parsed.visualizer or parsed.smoke_test:
+            return launch_visualizer_desktop(
+                smoke_test=parsed.smoke_test,
+                no_browser=parsed.no_browser,
+                port=parsed.port,
+            )
 
         if parsed.shell or tessent_mode:
             from agent_mama.shell import TessentSession

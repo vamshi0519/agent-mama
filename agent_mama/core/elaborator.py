@@ -1815,10 +1815,23 @@ class _Pass2Elaborator:
         cyc_color: dict[str, int] = {}
         reported_cyc_nodes: set[str] = set()
 
-        def dfs_comb(node: str, path: list[str]) -> None:
-            cyc_color[node] = 1
-            path.append(node)
-            for nxt in sorted(comb_adj.get(node, ())):
+        for start_n in sorted(comb_adj):
+            if cyc_color.get(start_n, 0) != 0:
+                continue
+            cyc_color[start_n] = 1
+            path: list[str] = [start_n]
+            stack: list[tuple[str, list[str], int]] = [
+                (start_n, sorted(comb_adj.get(start_n, ())), 0)
+            ]
+            while stack:
+                node, neighbors, idx = stack[-1]
+                if idx >= len(neighbors):
+                    stack.pop()
+                    path.pop()
+                    cyc_color[node] = 2
+                    continue
+                stack[-1] = (node, neighbors, idx + 1)
+                nxt = neighbors[idx]
                 st = cyc_color.get(nxt, 0)
                 if st == 1 and nxt not in reported_cyc_nodes:
                     loop_start = path.index(nxt)
@@ -1835,13 +1848,9 @@ class _Pass2Elaborator:
                         )
                     )
                 elif st == 0:
-                    dfs_comb(nxt, path)
-            path.pop()
-            cyc_color[node] = 2
-
-        for start_n in sorted(comb_adj):
-            if cyc_color.get(start_n, 0) == 0:
-                dfs_comb(start_n, [])
+                    cyc_color[nxt] = 1
+                    path.append(nxt)
+                    stack.append((nxt, sorted(comb_adj.get(nxt, ())), 0))
 
         # 7) Final Pass-2 RTL vs Gate classification (respecting manual overrides)
         has_proc = bool(art.always_blocks or art.initial_blocks)

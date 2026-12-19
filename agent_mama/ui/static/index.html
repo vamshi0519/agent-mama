@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent MAMA — Tessent Visualizer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="viz-topbar" data-testid="viz-header">
+    <div class="brand-group">
+      <span class="brand-logo">AGENT MAMA</span>
+      <span class="brand-sub">Tessent Visualizer</span>
+      <span id="design-badge" class="pill">No Design</span>
+      <span id="context-badge" class="pill pill-accent">dft [SETUP&gt;]</span>
+      <span id="ws-status" class="ws-dot ws-disconnected" title="WebSocket Status">Offline</span>
+    </div>
+
+    <div class="toolbar-group">
+      <label class="ctrl-label">
+        Theme
+        <select id="theme-select" aria-label="Theme selector">
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+          <option value="high-contrast">High Contrast</option>
+        </select>
+      </label>
+
+      <label class="ctrl-label">
+        Gate Level
+        <select id="gate-level-select" aria-label="Gate level selector">
+          <option value="primitive">Primitive</option>
+          <option value="design">Design</option>
+        </select>
+      </label>
+
+      <label class="ctrl-check">
+        <input id="defer-updates-chk" type="checkbox" />
+        Defer Redraw
+      </label>
+
+      <button id="btn-refresh" class="btn" type="button">Refresh</button>
+      <button id="btn-save-layout" class="btn" type="button">Save Layout</button>
+      <button id="btn-restore-layout" class="btn" type="button">Restore Layout</button>
+
+      <div class="dropdown">
+        <button id="btn-windows-menu" class="btn btn-primary" type="button">Windows (13) ▾</button>
+        <div id="windows-menu-popover" class="popover hidden" role="menu"></div>
+      </div>
+    </div>
+  </header>
+
+  <main id="viz-workspace" class="viz-workspace">
+    <section id="dock-left" class="dock-zone" data-dock-zone="left">
+      <div class="dock-tabs" data-tabs-for="left"></div>
+      <div class="dock-body" data-body-for="left"></div>
+    </section>
+
+    <div id="gutter-left" class="resize-gutter gutter-v" data-resize="left" title="Drag to resize left dock"></div>
+
+    <section id="dock-center" class="dock-zone" data-dock-zone="center">
+      <div class="dock-tabs" data-tabs-for="center"></div>
+      <div class="dock-body" data-body-for="center"></div>
+    </section>
+
+    <div id="gutter-right" class="resize-gutter gutter-v" data-resize="right" title="Drag to resize right dock"></div>
+
+    <section id="dock-right" class="dock-zone" data-dock-zone="right">
+      <div class="dock-tabs" data-tabs-for="right"></div>
+      <div class="dock-body" data-body-for="right"></div>
+    </section>
+
+    <div id="gutter-bottom" class="resize-gutter gutter-h" data-resize="bottom" title="Drag to resize bottom dock"></div>
+
+    <section id="dock-bottom" class="dock-zone" data-dock-zone="bottom">
+      <div class="dock-tabs" data-tabs-for="bottom"></div>
+      <div class="dock-body" data-body-for="bottom"></div>
+    </section>
+  </main>
+
+  <!-- Canonical 13 Visualizer Windows Template Staging -->
+  <div id="pane-pool" class="hidden">
+    <!-- 1. instance_browser -->
+    <article class="viz-pane" data-window="instance_browser" data-title="Instance Browser">
+      <div class="pane-toolbar">
+        <input id="inst-filter-pat" type="search" placeholder="Filter instances (*)" />
+        <label><input id="inst-scan-only" type="checkbox" /> Scan Only</label>
+        <button id="btn-filter-inst" class="btn btn-sm" type="button">Filter</button>
+      </div>
+      <div id="inst-tree-list" class="pane-scroll table-wrap"></div>
+    </article>
+
+    <!-- 2. library_browser -->
+    <article class="viz-pane" data-window="library_browser" data-title="Library Browser">
+      <div class="pane-toolbar">
+        <input id="lib-filter-pat" type="search" placeholder="Filter cells (*)" />
+        <select id="lib-role-select">
+          <option value="">All Roles</option>
+          <option value="dff">DFF</option>
+          <option value="sdff">SDFF</option>
+          <option value="buf">BUF</option>
+          <option value="inv">INV</option>
+          <option value="mux">MUX</option>
+          <option value="and">AND</option>
+        </select>
+        <label><input id="lib-scan-only" type="checkbox" /> Scan</label>
+        <button id="btn-filter-lib" class="btn btn-sm" type="button">Apply</button>
+      </div>
+      <div id="lib-cells-list" class="pane-scroll table-wrap"></div>
+    </article>
+
+    <!-- 3. drc_browser -->
+    <article class="viz-pane" data-window="drc_browser" data-title="DRC Browser">
+      <div class="pane-toolbar">
+        <input id="drc-family-filter" type="text" placeholder="Family (C,T,S,E...)" />
+        <select id="drc-severity-filter">
+          <option value="">All Severities</option>
+          <option value="Error">Error</option>
+          <option value="Warning">Warning</option>
+          <option value="Note">Note</option>
+        </select>
+        <label><input id="drc-vis-only" type="checkbox" /> Visualizable</label>
+        <button id="btn-filter-drc" class="btn btn-sm" type="button">Filter</button>
+      </div>
+      <div id="drc-table-wrap" class="pane-scroll table-wrap"></div>
+    </article>
+
+    <!-- 4. flat_schematic -->
+    <article class="viz-pane" data-window="flat_schematic" data-title="Flat Schematic">
+      <div class="pane-toolbar">
+        <span id="sch-summary-lbl" class="muted">Gates: 0 | Level: primitive</span>
+        <button id="btn-gr-shift" class="btn btn-sm" type="button">Shift Values</button>
+        <button id="btn-gr-capture" class="btn btn-sm" type="button">Capture Values</button>
+        <button id="btn-sch-fit" class="btn btn-sm" type="button">Fit</button>
+        <button id="btn-sch-clear" class="btn btn-sm" type="button">Clear Traces</button>
+        <button id="btn-sch-dofile" class="btn btn-sm" type="button">Dofile</button>
+        <button id="btn-sch-svg" class="btn btn-sm" type="button">Export SVG</button>
+      </div>
+      <div id="flat-schematic-canvas" class="pane-scroll schematic-host"></div>
+    </article>
+
+    <!-- 5. hierarchical_schematic -->
+    <article class="viz-pane" data-window="hierarchical_schematic" data-title="Hierarchical Schematic">
+      <div class="pane-toolbar">
+        <span id="hier-breadcrumb" class="muted">Top: -</span>
+      </div>
+      <div id="hier-schematic-canvas" class="pane-scroll schematic-host"></div>
+    </article>
+
+    <!-- 6. hdl_viewer -->
+    <article class="viz-pane" data-window="hdl_viewer" data-title="HDL Viewer & Editor">
+      <div class="pane-toolbar">
+        <input id="hdl-file-path" type="text" placeholder="Path (.v/.sv/.do/.testproc/.tcd)" />
+        <input id="hdl-line-num" type="number" min="1" value="1" class="num-input" />
+        <button id="btn-hdl-open" class="btn btn-sm" type="button">Open</button>
+        <button id="btn-hdl-step" class="btn btn-sm" type="button">Step Line</button>
+        <button id="btn-hdl-run" class="btn btn-sm btn-primary" type="button">Run Buffer</button>
+      </div>
+      <div class="hdl-split">
+        <pre id="hdl-line-view" class="code-view"></pre>
+        <textarea id="hdl-editor-buf" class="code-editor" spellcheck="false" placeholder="# Enter Tcl/Tessent or inspect HDL source lines..."></textarea>
+      </div>
+    </article>
+
+    <!-- 7. wave_generator -->
+    <article class="viz-pane" data-window="wave_generator" data-title="Wave Generator">
+      <div class="pane-toolbar">
+        <span id="wave-status-lbl" class="muted">Waveform VCD / Pattern Host</span>
+        <span id="wave-badges-host" class="wave-badges-host"></span>
+        <input id="wave-vcd-path" type="text" placeholder="VCD path (.vcd)" />
+        <button id="btn-wave-load" class="btn btn-sm" type="button">Load VCD</button>
+        <input id="wave-sig-radix-target" type="hidden" />
+        <select id="wave-radix-select" aria-label="Waveform radix">
+          <option value="bin">BIN</option>
+          <option value="hex">HEX</option>
+          <option value="dec">DEC</option>
+          <option value="signed">SIGNED</option>
+        </select>
+        <input id="wave-cursor-time" type="number" min="0" value="0" class="num-input" />
+        <button id="btn-wave-cursor" class="btn btn-sm" type="button">+Cursor</button>
+        <button id="btn-wave-clear-cur" class="btn btn-sm" type="button">Clear Cursors</button>
+        <button id="btn-wave-jump-mm" class="btn btn-sm btn-primary" type="button">Next Mismatch</button>
+        <button id="btn-wave-clkmon" class="btn btn-sm" type="button">ClkMon</button>
+      </div>
+      <div id="wave-host-body" class="pane-scroll"></div>
+    </article>
+
+    <!-- 8. pin_data -->
+    <article class="viz-pane" data-window="pin_data" data-title="Pin Data">
+      <div class="pane-toolbar">
+        <input id="pin-inspect-input" type="text" placeholder="Pin or instance path..." />
+        <button id="btn-inspect-pin" class="btn btn-sm" type="button">Inspect</button>
+      </div>
+      <div id="pin-data-body" class="pane-scroll"></div>
+    </article>
+
+    <!-- 9. diagnosis_reports -->
+    <article class="viz-pane" data-window="diagnosis_reports" data-title="Diagnosis Reports">
+      <div class="pane-toolbar">
+        <span class="muted">ATPG &amp; Simulation Diagnostics</span>
+      </div>
+      <div id="diagnosis-body" class="pane-scroll"></div>
+    </article>
+
+    <!-- 10. transcript -->
+    <article class="viz-pane" data-window="transcript" data-title="Transcript">
+      <pre id="transcript-log" class="pane-scroll transcript-log"></pre>
+      <form id="transcript-form" class="transcript-prompt">
+        <span class="prompt-tag">TESSENT&gt;</span>
+        <input id="transcript-input" type="text" placeholder="Type Tessent command (e.g. report_drc_violations, check_design_rules)..." autocomplete="off" />
+        <button class="btn btn-sm btn-primary" type="submit">Exec</button>
+      </form>
+    </article>
+
+    <!-- 11. search_instances -->
+    <article class="viz-pane" data-window="search_instances" data-title="Search Instances">
+      <div class="pane-toolbar">
+        <input id="srch-inst-pat" type="search" placeholder="Glob/regex pattern..." />
+        <label><input id="srch-inst-rx" type="checkbox" /> Regex</label>
+        <button id="btn-srch-inst" class="btn btn-sm" type="button">Search</button>
+      </div>
+      <div id="srch-inst-results" class="pane-scroll table-wrap"></div>
+    </article>
+
+    <!-- 12. search_pins -->
+    <article class="viz-pane" data-window="search_pins" data-title="Search Pins">
+      <div class="pane-toolbar">
+        <input id="srch-pin-pat" type="search" placeholder="Glob/regex pin pattern..." />
+        <label><input id="srch-pin-rx" type="checkbox" /> Regex</label>
+        <button id="btn-srch-pin" class="btn btn-sm" type="button">Search</button>
+      </div>
+      <div id="srch-pin-results" class="pane-scroll table-wrap"></div>
+    </article>
+
+    <!-- 13. search_gate_pins -->
+    <article class="viz-pane" data-window="search_gate_pins" data-title="Search Gate Pins">
+      <div class="pane-toolbar">
+        <input id="srch-gpin-pat" type="search" placeholder="Flat gate pin pattern..." />
+        <label><input id="srch-gpin-rx" type="checkbox" /> Regex</label>
+        <button id="btn-srch-gpin" class="btn btn-sm" type="button">Search</button>
+      </div>
+      <div id="srch-gpin-results" class="pane-scroll table-wrap"></div>
+    </article>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
