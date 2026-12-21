@@ -1,9 +1,10 @@
 # Agent MAMA — Visualizer Replica Development Plan
 
 **Document ID:** AM-VIS-PLAN-001  
-**Version:** 1.0  
+**Version:** 1.1  
 **Status:** LOCKED — approved for execution  
 **Approved:** 2026-12-21  
+**Amendment:** v1.1 — frontend-only scope restriction  
 **Repository:** https://github.com/vamshi0519/agent-mama  
 **Scope:** Incremental development of the Agent MAMA Visualizer
 
@@ -216,3 +217,47 @@ This is a Visualizer-specific execution plan. The repository's existing `IMPLEME
 The roadmap, milestone order, guiding principles, and acceptance gates are the approved baseline. Any material change to scope, order, or acceptance criteria requires a new versioned amendment (for example, v1.1), a clear change summary, and explicit project-owner approval.
 
 Locking this document does not mean that any development milestone has been completed. Milestone completion requires the evidence and approval defined above.
+
+
+---
+
+## 10. Binding scope restriction — frontend/Visualizer only
+
+**This restriction overrides any broader wording elsewhere in this plan.**
+
+All implementation work under this plan is limited to the existing Visualizer frontend: its UI, presentation, layout, styling, and client-side interactions in the existing frontend assets.
+
+### Prohibited changes
+
+Do not modify:
+- Python backend code or backend modules.
+- HTTP/WebSocket server implementation or server behavior.
+- JSON-RPC handlers, backend commands, or API contracts.
+- DesignIR, FlatModel, database/storage structures, or other backend data models.
+- DRC, scan, fault, ATPG, simulation, synthesis, or other engines.
+- Backend configuration, dependencies, or backend tests.
+
+The existing backend must be treated as a read-only, fixed provider of data and services. It may be inspected read-only when necessary to understand the existing frontend contract, but it must not be edited.
+
+### Frontend integration rule
+
+The Visualizer may consume only data and operations already exposed by the current backend interfaces. Do not add, change, or extend backend endpoints or payloads to support a UI feature.
+
+If a proposed Visualizer feature cannot be implemented using the existing frontend assets and existing backend interfaces, stop that feature, document the exact limitation and the backend capability it would require, and ask the project owner for explicit written approval before considering any backend change. Until such approval is given, leave the backend untouched and defer that feature or provide a frontend-only alternative.
+
+### Frontend-only acceptance gate
+
+Every pull request under this plan must:
+1. List the exact files changed.
+2. Demonstrate that all changed files are within the approved frontend/Visualizer scope.
+3. Confirm that no backend, server, API, data-model, engine, or backend-test files were modified.
+4. Include relevant frontend validation and regression evidence.
+5. Be reviewed and approved by the project owner before merge.
+
+A change that violates this restriction is out of scope and must not be merged under this plan.
+
+## 11. Amendment and lock declaration
+
+**Version 1.1 is locked for execution as of 2026-12-21.** It adds the mandatory frontend-only restriction and supersedes any conflicting scope interpretation in version 1.0. All other roadmap milestones remain subject to the restriction above.
+
+Any future change to this restriction requires a new versioned amendment and the project owner's explicit approval.
