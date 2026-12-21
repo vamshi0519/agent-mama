@@ -35,6 +35,8 @@ const state = {
   filteredInstRows: null,
   filteredLibRows: null,
   filteredDrcText: null,
+  expandedInstancePaths: new Set(),
+  hierarchyInitialized: false,
 };
 
 function escHtml(s) {
@@ -251,22 +253,128 @@ function applySnapshot(snap) {
   renderWindowsPopover();
 }
 
+function buildInstanceHierarchy(rows) {
+  const roots = [];
+  const byPath = new Map();
+
+  for (const row of rows) {
+    const rawPath = String(row.path || "").trim();
+    if (!rawPath) continue;
+    const separator = rawPath.includes("/") ? "/" : (rawPath.includes(".") ? "." : "/");
+    const parts = rawPath.split(separator).filter(Boolean);
+    let parent = null;
+
+    parts.forEach((part, index) => {
+      const key = parts.slice(0, index + 1).join(separator);
+      let node = byPath.get(key);
+      if (!node) {
+        node = { key, label: part, children: [], data: null, depth: index };
+        byPath.set(key, node);
+        if (parent) parent.children.push(node);
+        else roots.push(node);
+      }
+      if (index === parts.length - 1) node.data = row;
+      parent = node;
+    });
+  }
+
+  const sortNodes = (nodes) => {
+    nodes.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }));
+    nodes.forEach((node) => sortNodes(node.children));
+  };
+  sortNodes(roots);
+  return roots;
+}
+
+function visitInstanceNodes(nodes, callback) {
+  for (const node of nodes) {
+    callback(node);
+    visitInstanceNodes(node.children, callback);
+  }
+}
+
+function setHierarchyExpanded(expanded) {
+  const rows = state.filteredInstRows ?? state.snapshot?.hierarchy?.nodes ?? [];
+  const roots = buildInstanceHierarchy(rows);
+  state.expandedInstancePaths.clear();
+  if (expanded) {
+    visitInstanceNodes(roots, (node) => {
+      if (node.children.length) state.expandedInstancePaths.add(node.key);
+    });
+  }
+  state.hierarchyInitialized = true;
+  renderInstanceBrowser();
+}
+
 function renderInstanceBrowser() {
   const el = document.getElementById("inst-tree-list");
   const rows = state.filteredInstRows ?? state.snapshot?.hierarchy?.nodes ?? [];
-  const sel = new Set(state.snapshot?.visualizer?.selection?.instances || []);
-  el.innerHTML = rows.length
-    ? `<table><thead><tr><th>Instance</th><th>Cell / Module</th><th>Scan</th></tr></thead><tbody>${rows
-        .map(
-          (r) =>
-            `<tr class="clickable ${sel.has(r.path) ? "selected" : ""}" data-probe-inst="${escHtml(r.path)}">` +
-            `<td>${escHtml(r.path)}</td><td>${escHtml(r.cell)}</td><td>${r.is_scan ? "Yes" : "-"}</td></tr>`
-        )
-        .join("")}</tbody></table>`
-    : `<div class="muted">No instances loaded.</div>`;
-  el.querySelectorAll("[data-probe-inst]").forEach((tr) =>
-    tr.addEventListener("click", () => crossProbe(tr.dataset.probeInst, "instance"))
-  );
+  const roots = buildInstanceHierarchy(rows);
+  const selected = new Set(state.snapshot?.visualizer?.selection?.instances || []);
+
+  if (!state.hierarchyInitialized) {
+    visitInstanceNodes(roots, (node) => {
+      if (node.children.length) state.expandedInstancePaths.add(node.key);
+    });
+    state.hierarchyInitialized = true;
+  }
+  if (state.filteredInstRows !== null) {
+    visitInstanceNodes(roots, (node) => {
+      if (node.children.length) state.expandedInstancePaths.add(node.key);
+    });
+  }
+
+  function renderNode(node) {
+    const hasChildren = node.children.length > 0;
+    const expanded = state.expandedInstancePaths.has(node.key);
+    const data = node.data || {};
+    const path = data.path || node.key;
+    const isLeaf = data.is_leaf !== undefined ? Boolean(data.is_leaf) : !hasChildren;
+    const kind = isLeaf ? "CELL" : "MODULE";
+    const cell = data.cell || data.module || (isLeaf ? "Leaf cell" : "Hierarchical module");
+    const isSelected = selected.has(path) || selected.has(node.key);
+    const scanBadge = data.is_scan ? '<span class="hier-scan-badge">SCAN</span>' : "";
+    const toggle = hasChildren
+      ? '<button type="button" class="hier-toggle" data-hier-toggle="' + escHtml(node.key) +
+        '" aria-label="' + (expanded ? "Collapse " : "Expand ") + escHtml(node.label) +
+        '" aria-expanded="' + String(expanded) + '">' + (expanded ? "▾" : "▸") + '</button>'
+      : '<span class="hier-toggle-spacer" aria-hidden="true">·</span>';
+    let html = '<div class="hier-tree-item">';
+    html += '<div class="hier-tree-row' + (isSelected ? " selected" : "") + '" style="--tree-depth:' +
+      node.depth + '" role="treeitem" aria-selected="' + String(isSelected) + '">';
+    html += toggle;
+    html += '<button type="button" class="hier-instance-select" data-probe-inst="' + escHtml(path) +
+      '" title="' + escHtml(path) + '">';
+    html += '<span class="hier-instance-name">' + escHtml(node.label) + '</span>';
+    html += '<span class="hier-kind-badge">' + kind + '</span>' + scanBadge;
+    html += '<span class="hier-cell-name">' + escHtml(cell) + '</span>';
+    html += '</button></div>';
+    if (hasChildren && expanded) {
+      html += '<div class="hier-tree-children" role="group">' + node.children.map(renderNode).join("") + '</div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  el.innerHTML = roots.length
+    ? '<div class="hier-tree" role="tree" aria-label="Design instance hierarchy">' + roots.map(renderNode).join("") + '</div>'
+    : '<div class="muted">No instances loaded.</div>';
+
+  el.querySelectorAll("[data-hier-toggle]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const key = button.dataset.hierToggle;
+      if (state.expandedInstancePaths.has(key)) state.expandedInstancePaths.delete(key);
+      else state.expandedInstancePaths.add(key);
+      renderInstanceBrowser();
+    });
+  });
+  el.querySelectorAll("[data-probe-inst]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const path = button.dataset.probeInst;
+      crossProbe(path, "instance");
+    });
+  });
 }
 
 function renderLibraryBrowser() {
@@ -509,6 +617,15 @@ function wireToolbarAndPaneEvents() {
       scan_only: document.getElementById("inst-scan-only").checked,
     });
     state.filteredInstRows = JSON.parse(res.output || "[]");
+    renderInstanceBrowser();
+  });
+
+  document.getElementById("btn-expand-inst").addEventListener("click", () => setHierarchyExpanded(true));
+  document.getElementById("btn-collapse-inst").addEventListener("click", () => setHierarchyExpanded(false));
+  document.getElementById("btn-reset-inst-filter").addEventListener("click", () => {
+    state.filteredInstRows = null;
+    document.getElementById("inst-filter-pat").value = "";
+    document.getElementById("inst-scan-only").checked = false;
     renderInstanceBrowser();
   });
 
