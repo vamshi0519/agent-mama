@@ -317,3 +317,81 @@ tr.selected { background: var(--bg-selected); }
 .transcript-prompt { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-top: 1px solid var(--border); background: var(--bg-header); }
 .transcript-prompt input { flex: 1; font-family: Consolas, monospace; }
 .prompt-tag { font-weight: 700; color: var(--accent); font-size: 11px; }
+
+
+/* Hierarchical Instance Browser (Visualizer enhancement 001) */
+.hier-tree { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.hier-tree-item { min-width: 0; }
+.hier-tree-row {
+  display: flex;
+  align-items: center;
+  min-height: 27px;
+  border-radius: 3px;
+  padding: 1px 4px;
+  gap: 3px;
+}
+.hier-tree-row:hover { background: var(--bg-hover); }
+.hier-tree-row.selected { background: var(--bg-selected); outline: 1px solid var(--accent); }
+.hier-toggle, .hier-toggle-spacer {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+.hier-toggle { cursor: pointer; border-radius: 3px; }
+.hier-toggle:hover { background: var(--bg-selected); color: var(--accent); }
+.hier-instance-select {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  padding: 3px 5px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.hier-instance-select:hover { color: var(--accent); }
+.hier-instance-name {
+  min-width: 70px;
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hier-kind-badge, .hier-scan-badge {
+  flex: 0 0 auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  padding: 1px 4px;
+  color: var(--text-muted);
+  font-size: 9px;
+  letter-spacing: .03em;
+}
+.hier-scan-badge { border-color: var(--ok); color: var(--ok); }
+.hier-cell-name {
+  margin-left: auto;
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.hier-tree-children {
+  margin-left: 13px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
