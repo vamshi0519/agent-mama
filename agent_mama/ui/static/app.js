@@ -564,7 +564,23 @@ function wireToolbarAndPaneEvents() {
     const cmd = inp.value.trim();
     if (!cmd) return;
     inp.value = "";
-    await rpcCall("eval_command", { command: cmd });
+
+    const execButton = e.submitter || e.currentTarget.querySelector('button[type="submit"]');
+    if (execButton) execButton.disabled = true;
+    try {
+      const result = await rpcCall("eval_command", { command: cmd });
+      const output = result?.output;
+      if (output !== undefined && output !== null && String(output).trim()) {
+        appendTranscriptLine(String(output));
+      } else {
+        appendTranscriptLine("Command completed (no output).");
+      }
+    } catch (err) {
+      appendTranscriptLine(`ERROR: ${err?.message || String(err)}`);
+    } finally {
+      if (execButton) execButton.disabled = false;
+      inp.focus();
+    }
   });
 
   document.getElementById("btn-srch-inst").addEventListener("click", async () => {
